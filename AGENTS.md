@@ -16,6 +16,7 @@ Operational instructions for AI coding agents working in `again.`.
 ## 2. Branching, PRs & Verification
 
 - **Protected Branches:** Never commit or push directly to `main` or `staging`.
+- **Commit Identity & Trailers:** Always use repo-local Git identity `saurabhk0205 <saurabhk0205@gmail.com>` (never work/global Git credentials). **Never add `Co-authored-by` trailers** or any AI co-author attribution to commit messages.
 - **Workflow:** Branch from `staging` (`feat/*`, `fix/*`, `chore/*`, `docs/*`) -> PR to `staging` -> verify on staging Worker -> promotion PR from `staging` to `main`.
 - **Verification Before Completion (GRAVITAS):**
   - Ground before mutating: read target files, callers, and tests first.
