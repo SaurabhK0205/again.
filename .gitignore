@@ -1,0 +1,37 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+*.pem
+*.key
+
+# Dependencies & build output
+node_modules/
+dist/
+build/
+.wrangler/
+
+# Testing & coverage
+coverage/
+.nyc_output/
+
+# Local databases & logs
+*.sqlite
+*.sqlite3
+*.db
+*.log
+logs/
+
+# Temporary & OS files
+tmp/
+.tmp/
+.DS_Store
+Thumbs.db
+
+# IDE / local editor state
+.vscode/
+.idea/
+*.swp
+*.swo
