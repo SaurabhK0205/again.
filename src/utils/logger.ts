@@ -1,6 +1,9 @@
 type LogLevel = 'info' | 'warn' | 'error';
 
 function sanitizeValue(val: unknown): unknown {
+  if (Buffer.isBuffer(val) || val instanceof Uint8Array || val instanceof ArrayBuffer) {
+    return '[REDACTED]';
+  }
   if (typeof val === 'string') {
     return val
       .replace(/\/media\/r\/[^\s"'?&]+/g, '/media/r/[REDACTED]')
