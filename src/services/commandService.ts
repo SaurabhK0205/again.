@@ -7,6 +7,7 @@ import { signReplayToken } from '../utils/crypto.ts';
 const CODE_RE = /^AG-\d{4,}$/i;
 
 export class CommandService {
+  private drainingDeletions = false;
   private repo: Repository;
   private storage: B2Storage;
   private ig: InstagramClient;
@@ -34,19 +35,33 @@ export class CommandService {
     }
   }
 
-  async drainStorageDeletions(): Promise<void> {
-    const pending = await this.repo.listPendingStorageDeletions(20);
-    for (const row of pending) {
-      try {
-        await this.storage.deleteObject(row.orig_key);
-        if (row.replay_key && row.replay_key !== row.orig_key) {
-          await this.storage.deleteObject(row.replay_key);
+  async drainStorageDeletions(): Promise<{ allDrained: boolean }> {
+    if (this.drainingDeletions) {
+      return { allDrained: false };
+    }
+    this.drainingDeletions = true;
+    const batchLimit = 20;
+    let failed = 0;
+    let batchCount = 0;
+    try {
+      const pending = await this.repo.listPendingStorageDeletions(batchLimit);
+      batchCount = pending.length;
+      for (const row of pending) {
+        try {
+          await this.storage.deleteObject(row.orig_key);
+          if (row.replay_key && row.replay_key !== row.orig_key) {
+            await this.storage.deleteObject(row.replay_key);
+          }
+          await this.repo.completeStorageDeletion(row.id);
+        } catch (err) {
+          failed += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.repo.markStorageDeletionFailed(row.id, row.attempts, msg.slice(0, 120)).catch(() => {});
         }
-        await this.repo.completeStorageDeletion(row.id);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await this.repo.markStorageDeletionFailed(row.id, row.attempts + 1, msg.slice(0, 120)).catch(() => {});
       }
+      return { allDrained: failed === 0 && batchCount < batchLimit };
+    } finally {
+      this.drainingDeletions = false;
     }
   }
 
@@ -135,8 +150,11 @@ export class CommandService {
     if (lower === 'confirm delete all') {
       const cutoff = eventCreatedAt ?? new Date().toISOString();
       await this.repo.deleteAllRecordingsAtomic(user.id, cutoff);
-      await this.drainStorageDeletions();
-      await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'All your saved recordings have been permanently deleted.');
+      const { allDrained } = await this.drainStorageDeletions();
+      const msg = allDrained
+        ? 'All your saved recordings have been permanently deleted.'
+        : 'All your saved recordings have been removed from your vault. Storage cleanup is queued.';
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, msg);
       return;
     }
 
@@ -170,8 +188,11 @@ export class CommandService {
         await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
         return;
       }
-      await this.drainStorageDeletions();
-      await this.sendTextOrThrow(igAccountId, user.platform_user_id, `${code} has been permanently deleted.`);
+      const { allDrained } = await this.drainStorageDeletions();
+      const msg = allDrained
+        ? `${code} has been permanently deleted.`
+        : `${code} has been removed from your vault. Storage cleanup is queued.`;
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, msg);
       return;
     }
 

@@ -170,6 +170,47 @@ describe('CommandService P0 commands', () => {
       'All your saved recordings have been permanently deleted.'
     );
   });
+
+  it('uses pending-cleanup wording and passes row.attempts once when B2 delete fails', async () => {
+    const rec = makeRecording();
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const deleteObject = vi.fn().mockRejectedValue(new Error('b2 timeout'));
+    const repo = {
+      deleteRecordingAtomic: vi.fn().mockResolvedValue({
+        deleted: true,
+        orig_key: rec.orig_key,
+        replay_key: rec.replay_key,
+      }),
+      listPendingStorageDeletions: vi.fn().mockResolvedValue([
+        {
+          id: 'del-fail',
+          orig_key: rec.orig_key,
+          replay_key: rec.replay_key,
+          attempts: 2,
+          last_error: null,
+          created_at: '2026-12-30T10:00:00Z',
+        },
+      ]),
+      completeStorageDeletion: vi.fn(),
+      markStorageDeletionFailed: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    const svc = new CommandService(
+      repo,
+      { deleteObject } as any,
+      { sendTextReply, sendAudioReply: vi.fn() } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+
+    await svc.handleCommand(makeUser(), 'ig-bot-1', 'confirm delete AG-0001');
+    expect(repo.markStorageDeletionFailed).toHaveBeenCalledWith('del-fail', 2, 'b2 timeout');
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-123',
+      'AG-0001 has been removed from your vault. Storage cleanup is queued.'
+    );
+  });
 });
 
 describe('Hono app routes (webhook + /media/r/:token)', () => {
@@ -343,7 +384,8 @@ describe('IngestionService recovery & quota handling', () => {
           .fn()
           .mockResolvedValueOnce({ outcome: 'created', code: 'AG-0002' })
           .mockResolvedValueOnce({ outcome: 'duplicate_mid', code: 'AG-0002' })
-          .mockResolvedValueOnce({ outcome: 'quota_exceeded_count', code: null }),
+          .mockResolvedValueOnce({ outcome: 'quota_exceeded_count', code: null })
+          .mockResolvedValueOnce({ outcome: 'duplicate_mid_deleted', code: 'AG-0003' }),
         completeWebhookEvent: vi.fn().mockResolvedValue(undefined),
       } as any;
 
@@ -379,6 +421,29 @@ describe('IngestionService recovery & quota handling', () => {
         'igsid-123',
         expect.stringContaining('500-recording free limit')
       );
+
+      // Deleted duplicate mid: cleans up B2 and does not send "Saved as"
+      repo.claimPendingWebhookEvents.mockResolvedValueOnce([
+        {
+          id: 'ev-3',
+          lease_token: 'lease-4',
+          event_type: 'audio',
+          attempts: 1,
+          created_at: '2026-12-30T10:02:00Z',
+          payload_meta: {
+            platform: 'instagram',
+            igAccountId: 'ig-bot-1',
+            senderId: 'igsid-123',
+            mid: 'mid-3',
+            attachmentIndex: 0,
+            mediaUrl: 'https://lookaside.fbsbx.com/a3',
+          },
+        },
+      ]);
+      await ingestion.drainWebhookInbox();
+      expect(deleteObject).toHaveBeenCalledTimes(3);
+      expect(sendTextReply).toHaveBeenCalledTimes(3);
+      expect(repo.completeWebhookEvent).toHaveBeenCalledWith('ev-3', 'lease-4', 'completed');
     } finally {
       globalThis.fetch = origFetch;
     }

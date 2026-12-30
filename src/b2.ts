@@ -69,7 +69,10 @@ export class B2Storage {
   }
 
   async deleteObject(key: string): Promise<void> {
-    const res = await this.client.fetch(this.objectUrl(key), { method: 'DELETE' });
+    const res = await this.client.fetch(this.objectUrl(key), {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(10_000),
+    });
     if (!res.ok && res.status !== 204 && res.status !== 404) {
       const errText = await res.text().catch(() => '');
       throw new Error(`B2 DELETE ${key} failed (${res.status}): ${errText.slice(0, 200)}`);

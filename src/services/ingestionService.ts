@@ -41,10 +41,6 @@ export class IngestionService {
     if (this.draining) return;
     this.draining = true;
     try {
-      await this.commands.drainStorageDeletions().catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        logEvent('error', 'storage_deletion_drain_failed', { error: msg });
-      });
       const events = await this.repo.claimPendingWebhookEvents(20, 120);
       for (const ev of events) {
         if (!ev.lease_token) continue;
@@ -82,6 +78,11 @@ export class IngestionService {
     } finally {
       this.draining = false;
     }
+
+    await this.commands.drainStorageDeletions().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      logEvent('error', 'storage_deletion_drain_failed', { error: msg });
+    });
   }
 
   private async processCommandEvent(

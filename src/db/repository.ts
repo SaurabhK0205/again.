@@ -165,6 +165,7 @@ export class Repository {
     const { data, error } = await this.db
       .from('storage_deletions')
       .select('id, orig_key, replay_key, attempts')
+      .order('attempts', { ascending: true })
       .order('created_at', { ascending: true })
       .limit(limit);
     if (error) throw new Error(`listPendingStorageDeletions failed: ${error.message}`);

@@ -307,7 +307,11 @@ BEGIN
   LIMIT 1;
 
   IF FOUND THEN
-    RETURN QUERY SELECT 'duplicate_mid'::text, v_existing.id, v_existing.code;
+    IF v_existing.deleted_at IS NOT NULL THEN
+      RETURN QUERY SELECT 'duplicate_mid_deleted'::text, v_existing.id, v_existing.code;
+    ELSE
+      RETURN QUERY SELECT 'duplicate_mid'::text, v_existing.id, v_existing.code;
+    END IF;
     RETURN;
   END IF;
 
