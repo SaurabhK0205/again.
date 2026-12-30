@@ -73,11 +73,12 @@ export function extractVerdict(text) {
   if (rawVerdicts.length === 0) {
     return { verdict: null, reason: 'No valid verdict line found in review output' };
   }
-  if (rawVerdicts.length > 1) {
+  const distinctVerdicts = [...new Set(rawVerdicts)];
+  if (distinctVerdicts.length > 1) {
     return { verdict: null, reason: `Ambiguous review output: multiple verdict lines detected (${rawVerdicts.join(', ')})` };
   }
 
-  const single = rawVerdicts[0];
+  const single = distinctVerdicts[0];
   if (single.startsWith('TEMPLATE_PLACEHOLDER:')) {
     return { verdict: null, reason: `Unrendered template placeholder verdict: "${single.slice(22)}"` };
   }
