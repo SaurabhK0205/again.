@@ -166,7 +166,7 @@ DECLARE
 BEGIN
   UPDATE webhook_events w
   SET status = 'processing',
-      lease_token = gen_random_uuid(),
+      lease_token = v_token,
       lease_expires_at = now() + make_interval(secs => p_lease_seconds),
       attempts = w.attempts + 1,
       updated_at = now()
@@ -176,7 +176,7 @@ BEGIN
       w.status = 'pending'
       OR (w.status = 'processing' AND w.lease_expires_at < now())
     )
-  RETURNING w.attempts INTO v_attempts;
+  RETURNING w.lease_token, w.attempts INTO v_token, v_attempts;
 
   IF NOT FOUND THEN
     RETURN QUERY SELECT false, NULL::uuid, 0;
