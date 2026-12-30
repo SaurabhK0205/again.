@@ -117,11 +117,10 @@ AUDIT CRITERIA:
 5. BLOCKING REVIEW GATES:
    - Nemotron is a mandatory approval gate. Missing API keys, provider errors, timeouts, malformed verdicts, and non-APPROVE verdicts must fail its check.
    - Do not recommend continue-on-error, warn-only behavior, or a manual bypass. Delaying merges during reviewer outages is an intentional repository policy.
-`;
 
 6. INSTAGRAM CDN HOST COVERAGE:
-   - The application intentionally permits Instagram media hosts under cdninstagram.com and fbcdn.net, plus Messenger image hosts under fbsbx.com. Existing host validation tests cover nested CDN subdomains.
-   - CSP host wildcards cover subdomains at any depth. Report missing image hosts only when evidence shows a required, valid host outside these suffixes.
+   - The application intentionally permits Instagram/Meta media hosts under cdninstagram.com, fbcdn.net, and fbsbx.com.
+   - Reject private, loopback, link-local, and metadata IPs on media downloads and redirect hops.
 
 DECISION PROTOCOL:
 - Reserve REQUEST_CHANGES strictly for verified functional bugs, real security vulnerabilities, race conditions, or literal U+2014/U+2013 characters in '+' lines. Do NOT claim a helper is undefined solely because its definition sits outside diff hunks.
@@ -132,11 +131,11 @@ or
 
 Followed by:
 #### Production Invariants Check
-- [x or ] Concurrency & Atomic CAS Locks
-- [x or ] Store Parity (InMemoryStore vs Supabase)
-- [x or ] Meta 24h Window & DM Length Ceiling (< 950 chars)
-- [x or ] Anti-AI-slop & Human Copy (no em-dashes)
-- [x or ] Error Handling, XSS & Fail-Closed State
+- [x or ] X-Hub-Signature-256 & Secret/Log Redaction
+- [x or ] Durable Inbox Leases & Idempotency
+- [x or ] Media Magic-Byte Validation & Replay Revocation
+- [x or ] Calm Human Copy (no em-dashes, no AI features)
+- [x or ] Error Handling & Fail-Closed State
 
 #### Deep Reasoning Findings
 (Detail specific architectural risks, subtle race conditions, or edge cases with file paths and line references. If clean, state "No architectural vulnerabilities or race conditions detected. Production invariants satisfied.")
@@ -145,7 +144,7 @@ Followed by:
 
 const openRouterHeaders = {
   'HTTP-Referer': `https://github.com/${REPO}`,
-  'X-Title': 'Reeler-PR-Reviewer',
+  'X-Title': 'again-PR-Reviewer',
 };
 
 const providers = [

@@ -23,7 +23,7 @@
 | Queue publication failure | Event recovered by Cron reconciliation | Recovery test output | **Pending** |
 | Duplicate webhook | No duplicate recording | Database `UNIQUE` / test evidence | **Pending** |
 | Audio validation | Invalid media / >16 MB rejected | Test output | **Pending** |
-| R2 upload | Original bytes preserved | SHA-256 & byte-size verification | **Pending** |
+| B2 upload | Original bytes preserved | SHA-256 & byte-size verification (`2026-12-30`: `again-staging-01`) | **Passed** |
 | Replay authorization | Unauthorized / expired / wrong-user rejected | Test output (`401`/`403`/`404`) | **Pending** |
 | Deletion | Recording no longer playable immediately | `/media/r/:token` returns `404` post-delete | **Pending** |
 | Forwarded voice note | Usable audio attachment received | Real Instagram DM forward test (`2026-12-29`: `200 OK`, `23,445 B`, `ogg`) | **Passed** |
@@ -34,7 +34,5 @@
 
 ## 3. Remaining Blockers
 
-1. **Instagram Professional Account & Linked Facebook Page:** Not yet created.
-2. **Meta App (`instagram_manage_messages`):** Not yet created; blocks webhook secret, Page Access Token, and live tests.
-3. **Cloudflare & Supabase Provisioning:** Not yet authorized (R2 buckets, Queue, Workers Paid/Free, Supabase project).
-4. **Git Repository & Domain:** Not yet initialized/selected.
+1. **Supabase Project:** Not yet provisioned (blocks P0 `webhook_events` and `recordings` persistence; current spike uses Backblaze B2 metadata markers).
+2. **Production Instagram Handle & Meta App Review:** Staging `@again.staging` + `again.` Meta App are active in Development mode; public launch requires Meta App Review (`instagram_manage_messages`) and a production domain.

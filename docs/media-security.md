@@ -22,7 +22,7 @@
 - **Why URL Token Is Required:** Meta's Send API (`POST /{ig_id}/messages` with `attachment.payload.url`) fetches outbound audio from Meta's servers via `GET` without custom `Authorization` headers.
 - **Endpoint:** `GET /media/r/:token` (path-scoped, never query-string).
 - **Token Format:** `v1.<kid>.<payload_b64u>.<sig_b64u>` signed with HMAC-SHA256 (`120s` TTL, `aud: 'ig_replay'`, `rid`, `uid`, `jti`, `kid` for key rotation).
-- **Mandatory Live Check:** Every `GET /media/r/:token` verifies HMAC + expiry **and** queries Supabase `recordings` for `id = rid AND user_id = uid AND deleted_at IS NULL`. Deleted recordings immediately return `404`.
+- **Mandatory Live Check (Planned P0 / Spike B2 Meta):** Every `GET /media/r/:token` verifies HMAC + expiry **and** checks recording ownership + `deleted_at IS NULL` (in Supabase `recordings` for P0; in Backblaze B2 `meta/{rid}.json` for `src/node-spike.ts`). Deleted recordings immediately return `404`.
 - **Range & Headers:**
   - Forward HTTP `Range` to Backblaze B2 `GetObject`, returning `206 Partial Content` + `Content-Range` (or `416 Range Not Satisfiable` on invalid range).
   - Enforce `Cache-Control: private, no-store, max-age=0`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Content-Disposition: inline`, and redact `/media/r/[REDACTED]` in logs.

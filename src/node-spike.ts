@@ -1,6 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -22,10 +24,10 @@ const b2 = new B2Storage({
   appKey: process.env.B2_APP_KEY ?? '',
 });
 
-const META_APP_SECRET = process.env.META_APP_SECRET ?? '';
-const META_VERIFY_TOKEN = process.env.META_VERIFY_TOKEN ?? '';
-const META_ACCESS_TOKEN = process.env.META_ACCESS_TOKEN ?? '';
-const MEDIA_SIGNING_SECRET = process.env.MEDIA_SIGNING_SECRET_v1 ?? '';
+const META_APP_SECRET = (process.env.META_APP_SECRET ?? '').trim();
+const META_VERIFY_TOKEN = (process.env.META_VERIFY_TOKEN ?? '').trim();
+const META_ACCESS_TOKEN = (process.env.META_ACCESS_TOKEN ?? '').trim();
+const MEDIA_SIGNING_SECRET = (process.env.MEDIA_SIGNING_SECRET_v1 ?? '').trim();
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
@@ -54,7 +56,49 @@ function detectAudioMagic(bytes: Uint8Array): { kind: string; mime: string; ext:
   return { kind: 'unknown', mime: 'application/octet-stream', ext: 'bin' };
 }
 
-function signReplayToken(rid: string, uid: string, ttlSeconds = 120): string {
+function isAllowedMetaMediaHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'lookaside.fbsbx.com' ||
+    host.endsWith('.fbsbx.com') ||
+    host.endsWith('.fbcdn.net') ||
+    host.endsWith('.cdninstagram.com')
+  );
+}
+
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  const lower = ip.toLowerCase().replace(/^::ffff:/, '');
+  if (lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) {
+    return true;
+  }
+  const parts = lower.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return isIP(ip) !== 0;
+  }
+  const [a, b] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+async function assertSafeMetaUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:') throw new Error('non-https-url');
+  if (isIP(parsed.hostname) !== 0 || !isAllowedMetaMediaHost(parsed.hostname)) {
+    throw new Error('disallowed-media-host');
+  }
+  const resolved = await lookup(parsed.hostname, { all: true });
+  if (resolved.length === 0 || resolved.some((entry) => isPrivateOrLoopbackIp(entry.address))) {
+    throw new Error('disallowed-resolved-ip');
+  }
+  return parsed;
+}
+
+function signReplayToken(rid: string, uid: string, ttlSeconds = 120): string | null {
+  if (!MEDIA_SIGNING_SECRET) return null;
   const payload = {
     aud: 'ig_replay',
     rid,
@@ -69,6 +113,7 @@ function signReplayToken(rid: string, uid: string, ttlSeconds = 120): string {
 }
 
 function verifyReplayToken(token: string): { rid: string; uid: string } | null {
+  if (!MEDIA_SIGNING_SECRET) return null;
   const parts = token.split('.');
   if (parts.length !== 4 || parts[0] !== 'v1' || parts[1] !== 'v1') return null;
   const signingInput = `${parts[0]}.${parts[1]}.${parts[2]}`;
@@ -89,8 +134,7 @@ async function fetchMetaAudio(rawUrl: string): Promise<Uint8Array> {
   let currentUrl = rawUrl;
   let res: Response | null = null;
   for (let hop = 0; hop <= 3; hop++) {
-    const parsed = new URL(currentUrl);
-    if (parsed.protocol !== 'https:') throw new Error('non-https-url');
+    await assertSafeMetaUrl(currentUrl);
     const headers: Record<string, string> = { 'User-Agent': 'curl/8.14.1', Accept: '*/*' };
     if (hop === 0 && META_ACCESS_TOKEN) headers.Authorization = `Bearer ${META_ACCESS_TOKEN}`;
     res = await fetch(currentUrl, { headers, redirect: 'manual', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
@@ -98,19 +142,55 @@ async function fetchMetaAudio(rawUrl: string): Promise<Uint8Array> {
       const loc = res.headers.get('location');
       await res.body?.cancel().catch(() => {});
       if (!loc) throw new Error('redirect-missing-location');
-      currentUrl = new URL(loc, currentUrl).toString();
+      const nextUrl = new URL(loc, currentUrl).toString();
+      await assertSafeMetaUrl(nextUrl);
+      currentUrl = nextUrl;
       continue;
     }
     break;
   }
-  if (!res || !res.ok || !res.body) throw new Error(`download-failed-${res?.status ?? 0}`);
+  if (!res || !res.ok || !res.body) {
+    await res?.body?.cancel().catch(() => {});
+    throw new Error(`download-failed-${res?.status ?? 0}`);
+  }
   if ((res.headers.get('content-type') ?? '').startsWith('text/html')) {
     await res.body.cancel().catch(() => {});
     throw new Error('html-login-wall');
   }
-  const buf = new Uint8Array(await res.arrayBuffer());
-  if (buf.byteLength > MAX_AUDIO_BYTES) throw new Error('exceeds-16mb');
-  return buf;
+
+  const contentLength = Number(res.headers.get('content-length') ?? '0');
+  if (contentLength > MAX_AUDIO_BYTES) {
+    await res.body.cancel().catch(() => {});
+    throw new Error('exceeds-16mb');
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_AUDIO_BYTES) {
+          await reader.cancel();
+          throw new Error('exceeds-16mb');
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
 }
 
 async function transcodeOggToM4a(oggBytes: Uint8Array): Promise<Uint8Array> {
@@ -184,59 +264,125 @@ app.post('/api/instagram/webhook', async (c) => {
     for (const item of entry?.messaging ?? []) {
       const msg = item?.message;
       if (!msg || msg.is_echo) continue;
+
       const senderId = String(item?.sender?.id ?? 'unknown');
       const mid = String(msg?.mid ?? 'unknown');
-      const text = typeof msg?.text === 'string' ? msg.text.trim().toLowerCase() : '';
+      const eventTs = Number(item?.timestamp ?? Date.now());
+      const midHash = createHash('sha256').update(mid).digest('hex');
+      const processedKey = `spike/processed/${midHash}.json`;
 
-      for (const att of msg?.attachments ?? []) {
-        if (att?.type === 'audio' && typeof att?.payload?.url === 'string') {
-          const bytes = await fetchMetaAudio(att.payload.url);
-          const magic = detectAudioMagic(bytes);
-          const sha256 = createHash('sha256').update(bytes).digest('hex');
-          const baseId = mid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-          const origRid = `${baseId}.orig.${magic.ext}`;
-          await b2.putObject(`spike/${senderId}/${origRid}`, bytes, magic.mime);
-
-          let replayRid = origRid;
-          let replaySize = bytes.byteLength;
-          if (magic.kind === 'ogg') {
-            const m4aBytes = await transcodeOggToM4a(bytes);
-            replayRid = `${baseId}.replay.m4a`;
-            replaySize = m4aBytes.byteLength;
-            await b2.putObject(`spike/${senderId}/${replayRid}`, m4aBytes, 'audio/mp4');
-          }
-
-          await b2.putObject(
-            `spike/${senderId}/latest.json`,
-            JSON.stringify({ rid: replayRid, origRid, kind: magic.kind, origSize: bytes.byteLength, replaySize, sha256 }),
-            'application/json'
-          );
-          console.log(
-            JSON.stringify({
-              event: 'spike_b2_saved',
-              senderId,
-              origRid,
-              replayRid,
-              kind: magic.kind,
-              origSize: bytes.byteLength,
-              replaySize,
-              sha256Prefix: sha256.slice(0, 12),
-            })
-          );
-        }
-      }
-
-      if (text === 'spike-replay') {
-        const latestRes = await b2.getObject(`spike/${senderId}/latest.json`);
-        if (!latestRes.ok) {
-          console.log(JSON.stringify({ event: 'spike_replay_no_clip', senderId }));
+      try {
+        const existing = await b2.headObject(processedKey);
+        if (existing.exists) {
+          console.log(JSON.stringify({ event: 'spike_duplicate_suppressed', midHash: midHash.slice(0, 12) }));
           continue;
         }
-        const latest = (await latestRes.json()) as { rid: string };
-        const token = signReplayToken(latest.rid, senderId, 120);
-        const replayUrl = `${publicBase}/media/r/${token}`;
-        const sendRes = await sendInstagramAudioReply(igAccountId, senderId, replayUrl);
-        console.log(JSON.stringify({ event: 'spike_replay_sent', senderId, ok: sendRes.ok, status: sendRes.status, response: sendRes.body.slice(0, 200) }));
+
+        const text = typeof msg?.text === 'string' ? msg.text.trim().toLowerCase() : '';
+        const attachments = Array.isArray(msg?.attachments) ? msg.attachments : [];
+        let messageFailed = false;
+
+        for (let attIdx = 0; attIdx < attachments.length; attIdx++) {
+          const att = attachments[attIdx];
+          if (att?.type !== 'audio' || typeof att?.payload?.url !== 'string') continue;
+
+          try {
+            const bytes = await fetchMetaAudio(att.payload.url);
+            const magic = detectAudioMagic(bytes);
+            if (magic.kind === 'unknown') {
+              console.warn(JSON.stringify({ event: 'spike_unsupported_magic', senderId, attIdx }));
+              continue;
+            }
+
+            const sha256 = createHash('sha256').update(bytes).digest('hex');
+            const baseId = `${midHash.slice(0, 24)}_${attIdx}`;
+            const origRid = `${baseId}.orig.${magic.ext}`;
+            await b2.putObject(`spike/${senderId}/${origRid}`, bytes, magic.mime);
+
+            let replayRid = origRid;
+            let replayMime = magic.mime;
+            let replaySize = bytes.byteLength;
+            if (magic.kind === 'ogg') {
+              const m4aBytes = await transcodeOggToM4a(bytes);
+              replayRid = `${baseId}.replay.m4a`;
+              replayMime = 'audio/mp4';
+              replaySize = m4aBytes.byteLength;
+              await b2.putObject(`spike/${senderId}/${replayRid}`, m4aBytes, replayMime);
+            }
+
+            await b2.putObject(
+              `spike/${senderId}/meta/${replayRid}.json`,
+              JSON.stringify({ userId: senderId, rid: replayRid, mime: replayMime, deletedAt: null, eventTs }),
+              'application/json'
+            );
+
+            const latestRes = await b2.getObject(`spike/${senderId}/latest.json`);
+            let shouldUpdateLatest = true;
+            if (latestRes.ok) {
+              const prevLatest = (await latestRes.json().catch(() => null)) as { eventTs?: number } | null;
+              if (prevLatest && typeof prevLatest.eventTs === 'number' && prevLatest.eventTs > eventTs) {
+                shouldUpdateLatest = false;
+              }
+            } else {
+              await latestRes.body?.cancel().catch(() => {});
+            }
+
+            if (shouldUpdateLatest) {
+              await b2.putObject(
+                `spike/${senderId}/latest.json`,
+                JSON.stringify({ rid: replayRid, origRid, kind: magic.kind, origSize: bytes.byteLength, replaySize, sha256, eventTs }),
+                'application/json'
+              );
+            }
+
+            console.log(
+              JSON.stringify({
+                event: 'spike_b2_saved',
+                senderId,
+                origRid,
+                replayRid,
+                kind: magic.kind,
+                origSize: bytes.byteLength,
+                replaySize,
+                sha256Prefix: sha256.slice(0, 12),
+              })
+            );
+          } catch (attErr) {
+            const errMsg = attErr instanceof Error ? attErr.message : String(attErr);
+            const isPermanent =
+              errMsg.includes('download-failed-403') ||
+              errMsg.includes('download-failed-410') ||
+              errMsg.includes('exceeds-16mb') ||
+              errMsg.includes('disallowed');
+            console.error(JSON.stringify({ event: 'spike_attachment_error', senderId, attIdx, permanent: isPermanent, error: errMsg }));
+            if (!isPermanent) messageFailed = true;
+          }
+        }
+
+        if (text === 'spike-replay') {
+          if (!MEDIA_SIGNING_SECRET) {
+            return c.text('Signing secret not configured', 503);
+          }
+          const latestRes = await b2.getObject(`spike/${senderId}/latest.json`);
+          if (!latestRes.ok) {
+            await latestRes.body?.cancel().catch(() => {});
+            console.log(JSON.stringify({ event: 'spike_replay_no_clip', senderId }));
+          } else {
+            const latest = (await latestRes.json()) as { rid: string };
+            const token = signReplayToken(latest.rid, senderId, 120);
+            if (!token) return c.text('Signing secret not configured', 503);
+            const replayUrl = `${publicBase}/media/r/${token}`;
+            const sendRes = await sendInstagramAudioReply(igAccountId, senderId, replayUrl);
+            console.log(JSON.stringify({ event: 'spike_replay_sent', senderId, ok: sendRes.ok, status: sendRes.status }));
+            if (!sendRes.ok && sendRes.status >= 500) messageFailed = true;
+          }
+        }
+
+        if (!messageFailed) {
+          await b2.putObject(processedKey, JSON.stringify({ midHash, completedAt: Date.now() }), 'application/json');
+        }
+      } catch (msgErr) {
+        console.error(JSON.stringify({ event: 'spike_message_error', senderId, error: msgErr instanceof Error ? msgErr.message : String(msgErr) }));
       }
     }
   }
@@ -245,8 +391,21 @@ app.post('/api/instagram/webhook', async (c) => {
 });
 
 app.get('/media/r/:token', async (c) => {
+  if (!MEDIA_SIGNING_SECRET) {
+    return c.text('Signing secret not configured', 503);
+  }
   const claims = verifyReplayToken(c.req.param('token'));
   if (!claims) return c.text('Unauthorized', 401);
+
+  const metaRes = await b2.getObject(`spike/${claims.uid}/meta/${claims.rid}.json`);
+  if (!metaRes.ok) {
+    await metaRes.body?.cancel().catch(() => {});
+    return c.text('Not Found', 404);
+  }
+  const meta = (await metaRes.json().catch(() => null)) as { userId?: string; deletedAt?: string | null; mime?: string } | null;
+  if (!meta || meta.userId !== claims.uid || meta.deletedAt !== null) {
+    return c.text('Not Found', 404);
+  }
 
   const key = `spike/${claims.uid}/${claims.rid}`;
   const rangeHeader = c.req.header('if-range') ? undefined : c.req.header('range');
@@ -262,7 +421,7 @@ app.get('/media/r/:token', async (c) => {
   }
 
   const headers = new Headers();
-  headers.set('Content-Type', b2Res.headers.get('content-type') ?? 'audio/mp4');
+  headers.set('Content-Type', meta.mime ?? b2Res.headers.get('content-type') ?? 'audio/mp4');
   headers.set('Accept-Ranges', 'bytes');
   headers.set('Content-Disposition', 'inline');
   headers.set('Cache-Control', 'private, no-store, max-age=0');

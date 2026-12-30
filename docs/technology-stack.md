@@ -30,5 +30,5 @@
 - **Runtime:** Node.js `>=24.0.0`, TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`).
 - **Framework:** Hono (lightweight, standard Web `Request`/`Response` APIs, portable across Node/Render/Fly/self-hosted).
 - **Linting & Formatting:** ESLint (`typescript-eslint`) + Prettier.
-- **Testing:** `vitest` + real PostgreSQL (`postgres:16-alpine` in GitHub Actions) for atomic RPC/lease concurrency tests.
+- **Testing:** `vitest` (active for unit tests); real PostgreSQL (`postgres:16-alpine` in GitHub Actions) for atomic RPC/lease concurrency tests is **planned for P0** (not yet active in CI).
 - **Security:** `npm audit --audit-level=high`, CodeQL, `X-Hub-Signature-256` fail-closed verification, secret redaction in logs.

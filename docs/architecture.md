@@ -23,7 +23,9 @@ flowchart LR
 
 ---
 
-## 2. Durable Processing Pipeline
+## 2. Target Durable Processing Pipeline (Planned P0)
+
+> **Phase 0 Spike Note:** The current `src/node-spike.ts` processes audio synchronously before returning `200` and uses Backblaze B2 marker files (`spike/processed/...`, `spike/{uid}/meta/...`) without a Supabase database. The Supabase inbox and fenced-lease pipeline below is the **planned P0 architecture**.
 
 1. **Receive & Verify Webhook:** `POST /api/instagram/webhook` reads raw body bytes and verifies `X-Hub-Signature-256` against `META_APP_SECRET` (`401` fail closed).
 2. **Persist Event (Before 200 OK):** Insert into Supabase `webhook_events` (`event_key = 'instagram:' + mid`, `status = 'pending'`). Duplicate `event_key` returns `200 OK` idempotently; DB failure returns `503`.
@@ -36,7 +38,7 @@ flowchart LR
    - Reject `text/html` login walls and inspect magic bytes (`ftyp` for `.m4a`/`.mp4`, `OggS` for `.ogg`, `RIFF` for `.wav`, ADTS for `.aac`)—do **not** trust `Content-Type` alone (Meta serves both `.m4a` and `.ogg` voice notes as `video/mp4`).
    - Compute `SHA-256` via `node:crypto` `createHash('sha256')`.
 7. **Upload to Backblaze B2:** Upload to private bucket (`v1/{user_id}/{recording_uuid}.{ext}`) via S3 `PutObject`.
-8. **Store Metadata & Confirm:** Call `create_recording_atomic` RPC (allocates `AG-0001`, updates `storage_used_bytes`), call fenced `complete_webhook_event`, and send concise DM confirmation within the 24h window.
+8. **Store Metadata & Retryable Confirmation:** Call `create_recording_atomic` RPC (allocates `AG-0001`, updates `storage_used_bytes`), persist a `confirmation_status = 'pending'` state (or outbox) so Send API confirmation retries remain durable even after recording save, and call fenced `complete_webhook_event` once delivered within the 24h window.
 
 ---
 
@@ -44,7 +46,7 @@ flowchart LR
 
 - Meta's Send API (`type: "audio"`) requires an HTTPS URL Meta's servers can fetch without custom headers.
 - Generate a path-scoped HMAC-SHA256 token (`v1.<kid>.<payload>.<sig>`, `120s` TTL, `aud: 'ig_replay'`) pointing to `GET https://<domain>/media/r/<token>`.
-- On fetch, verify HMAC + expiry, query Supabase `recordings` for `user_id` ownership and `deleted_at IS NULL` (deleted clips return `404`), and stream from Backblaze B2 with `Cache-Control: private, no-store, max-age=0` and `Referrer-Policy: no-referrer`.
+- **Planned P0:** On fetch, verify HMAC + expiry, query Supabase `recordings` for `user_id` ownership and `deleted_at IS NULL` (deleted clips return `404`), and stream from Backblaze B2 with `Cache-Control: private, no-store, max-age=0` and `Referrer-Policy: no-referrer`. *(In the Phase 0 `src/node-spike.ts`, ownership and `deletedAt === null` are checked against the B2 `meta/{rid}.json` record.)*
 
 ---
 

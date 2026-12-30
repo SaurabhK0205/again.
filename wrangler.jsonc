@@ -4,7 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "invocation_logs": false
   }
   // Enable after activating R2 in Cloudflare Dashboard:
   // "r2_buckets": [

@@ -11,8 +11,9 @@
 **Phase 0 — Instagram Feasibility Verified (Ingestion) / Architecture Pivot**
 
 - **Verified Live (2026-12-29):** Both **direct** (`mp4/m4a`, 29,028 B) and **forwarded** (`ogg`, 23,445 B) Instagram voice notes deliver `attachments[].type === 'audio'` with a downloadable `lookaside.fbsbx.com` URL when fetched with `Authorization: Bearer` + a non-edge `User-Agent`.
+- **Verified Live (2026-12-30):** End-to-end **Outbound Replay** passed (`200 OK` on direct `.m4a` and `.ogg` -> `.m4a` compatibility copy served from Backblaze B2 via `/media/r/:token`).
 - **Cloudflare Workers & R2 Dropped:** Removed from the target architecture because Cloudflare R2 requires a payment card even for the free tier.
-- **Pending Verification:** End-to-end storage + **Outbound Replay** (Test 5) using Backblaze B2.
+- **Next Milestone:** Provision Supabase PostgreSQL and implement P0 core persistence (`webhook_events`, `recordings`, `recent`, `play`, `delete`).
 
 ---
 

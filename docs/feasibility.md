@@ -50,8 +50,8 @@ Cloudflare Workers & R2 were dropped because R2 requires a payment card on file 
 
 ---
 
-## 4. Blocked / Unverified Items Requiring User Action
+## 4. Remaining Prerequisites (Updated 2026-12-30)
 
-1. **Instagram Account & Meta App:** Not created. Blocks live webhook payload inspection for forwarded voice notes.
-2. **Domain Name:** Not selected. Needed for production Worker custom domain, Meta Privacy Policy / Data Deletion URLs, and optional web companion.
-3. **Cloudflare Workers Paid ($5/mo):** Required once Queues or >10ms CPU (e.g., 16 MB audio hashing/streaming) are used reliably.
+1. **Staging IG & Meta App:** Created (`@again.staging` linked to `Again.staging` FB Page; Meta App `again.` in Development mode). Production handle and Meta App Review (`instagram_manage_messages`) remain pending for public launch.
+2. **Supabase Project:** Not yet provisioned (needed for P0 durable inbox and recording metadata).
+3. **Domain Name:** Not selected yet (needed for production webhook, Privacy Policy / Data Deletion URLs).

@@ -142,6 +142,59 @@ export function detectAudioMagic(bytes: Uint8Array): string {
   return 'unknown';
 }
 
+function magicToMime(magic: string): string {
+  switch (magic) {
+    case 'mp4/m4a':
+      return 'audio/mp4';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'wav':
+      return 'audio/wav';
+    case 'aac-adts':
+      return 'audio/aac';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function isAllowedMetaMediaHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return false;
+  return (
+    host === 'lookaside.fbsbx.com' ||
+    host.endsWith('.fbsbx.com') ||
+    host.endsWith('.fbcdn.net') ||
+    host.endsWith('.cdninstagram.com')
+  );
+}
+
+async function readBoundedPrefix(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const remaining = maxBytes - total;
+        chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
+        total += value.byteLength;
+      }
+    }
+    await reader.cancel().catch(() => {});
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(Math.min(total, maxBytes));
+  let offset = 0;
+  for (const ch of chunks) {
+    merged.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 async function fetchMediaBounded(
   rawUrl: string,
   accessToken?: string
@@ -153,8 +206,8 @@ async function fetchMediaBounded(
 
   for (let hop = 0; hop <= 3; hop++) {
     const parsedHop = new URL(currentUrl);
-    if (parsedHop.protocol !== 'https:') {
-      return { ok: false, status: 0, authMode, redirectHosts, contentType: '', error: 'non-https-redirect' };
+    if (parsedHop.protocol !== 'https:' || !isAllowedMetaMediaHost(parsedHop.hostname)) {
+      return { ok: false, status: 0, authMode, redirectHosts, contentType: '', error: 'disallowed-media-host' };
     }
     const headers: Record<string, string> = {
       'User-Agent': 'curl/8.14.1',
@@ -176,6 +229,9 @@ async function fetchMediaBounded(
         return { ok: false, status: res.status, authMode, redirectHosts, contentType: '', error: 'redirect-missing-location' };
       }
       const nextUrl = new URL(loc, currentUrl);
+      if (nextUrl.protocol !== 'https:' || !isAllowedMetaMediaHost(nextUrl.hostname)) {
+        return { ok: false, status: res.status, authMode, redirectHosts, contentType: '', error: 'disallowed-redirect-host' };
+      }
       redirectHosts.push(`${nextUrl.hostname}${nextUrl.pathname}`);
       currentUrl = nextUrl.toString();
       continue;
@@ -190,7 +246,7 @@ async function fetchMediaBounded(
 
   const contentType = res.headers.get('content-type') ?? 'application/octet-stream';
   if (contentType.startsWith('text/html')) {
-    const htmlSnippet = await res.text().catch(() => '');
+    const htmlSnippet = await readBoundedPrefix(res.body, 4096);
     const titleMatch = htmlSnippet.match(/<title[^>]*>([^<]{0,120})<\/title>/i);
     return {
       ok: false,
@@ -289,83 +345,72 @@ app.post('/api/instagram/webhook', async (c) => {
 
       const senderId = String(item?.sender?.id ?? 'unknown');
       const mid = String(msg?.mid ?? 'unknown');
+      const eventTs = Number(item?.timestamp ?? Date.now());
+      const midHash = toHex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(mid)));
+      const processedKey = `spike/processed/${midHash}.json`;
+
+      if (c.env.SPIKE_BUCKET) {
+        const already = await c.env.SPIKE_BUCKET.head(processedKey);
+        if (already) continue;
+      }
+
       const attachments = Array.isArray(msg?.attachments) ? msg.attachments : [];
+      let messageFailed = false;
 
-      const sanitizedAttachments = attachments.map((att: any) => {
-        let urlHost = null;
-        if (typeof att?.payload?.url === 'string') {
-          try {
-            urlHost = new URL(att.payload.url).hostname;
-          } catch {
-            urlHost = 'invalid-url';
-          }
-        }
-        return {
-          type: att?.type ?? null,
-          payloadKeys: att?.payload && typeof att.payload === 'object' ? Object.keys(att.payload) : [],
-          urlHost,
-          hasUrl: typeof att?.payload?.url === 'string',
-        };
-      });
+      for (let attIdx = 0; attIdx < attachments.length; attIdx++) {
+        const att = attachments[attIdx];
+        if (att?.type !== 'audio' || typeof att?.payload?.url !== 'string') continue;
 
-      console.log(
-        JSON.stringify({
-          event: 'ig_message_received',
-          senderId,
-          mid,
-          hasText: typeof msg?.text === 'string',
-          textPreview: typeof msg?.text === 'string' ? msg.text.slice(0, 32) : null,
-          attachments: sanitizedAttachments,
-        })
-      );
-
-      for (const att of attachments) {
-        if (att?.type === 'audio' && typeof att?.payload?.url === 'string') {
-          const downloaded = await fetchMediaBounded(att.payload.url, c.env.META_ACCESS_TOKEN);
-          if (!downloaded.ok || !downloaded.bytes) {
-            console.error(
-              JSON.stringify({
-                event: 'spike_media_download_failed',
-                mid,
-                status: downloaded.status,
-                authMode: downloaded.authMode,
-                redirectHosts: downloaded.redirectHosts,
-                contentType: downloaded.contentType,
-                error: downloaded.error ?? 'http-error',
-              })
-            );
-            continue;
-          }
-
-          const sha256 = toHex(await crypto.subtle.digest('SHA-256', downloaded.bytes));
-          const magic = detectAudioMagic(downloaded.bytes);
-
-          console.log(
+        const downloaded = await fetchMediaBounded(att.payload.url, c.env.META_ACCESS_TOKEN);
+        if (!downloaded.ok || !downloaded.bytes) {
+          console.error(
             JSON.stringify({
-              event: 'spike_media_downloaded',
+              event: 'spike_media_download_failed',
               mid,
-              authMode: downloaded.authMode,
+              attIdx,
               status: downloaded.status,
+              authMode: downloaded.authMode,
+              redirectHosts: downloaded.redirectHosts,
               contentType: downloaded.contentType,
-              byteLength: downloaded.bytes.byteLength,
-              magic,
-              sha256Prefix: sha256.slice(0, 12),
+              error: downloaded.error ?? 'http-error',
             })
           );
+          if (downloaded.status >= 500 || downloaded.status === 0) messageFailed = true;
+          continue;
+        }
 
-          if (c.env.SPIKE_BUCKET) {
-            const r2Key = `spike/${senderId}/${mid.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-            await c.env.SPIKE_BUCKET.put(r2Key, downloaded.bytes, {
-              httpMetadata: { contentType: downloaded.contentType },
-              customMetadata: { sha256, magic },
-            });
+        const magic = detectAudioMagic(downloaded.bytes);
+        if (magic === 'unknown') {
+          console.warn(JSON.stringify({ event: 'spike_unsupported_magic', mid, attIdx }));
+          continue;
+        }
+        const detectedMime = magicToMime(magic);
+        const sha256 = toHex(await crypto.subtle.digest('SHA-256', downloaded.bytes));
+
+        if (c.env.SPIKE_BUCKET) {
+          const rid = `${midHash.slice(0, 24)}_${attIdx}`;
+          const r2Key = `spike/${senderId}/${rid}`;
+          await c.env.SPIKE_BUCKET.put(r2Key, downloaded.bytes, {
+            httpMetadata: { contentType: detectedMime },
+            customMetadata: { sha256, magic },
+          });
+          await c.env.SPIKE_BUCKET.put(
+            `spike/${senderId}/meta/${rid}.json`,
+            JSON.stringify({ userId: senderId, rid, mime: detectedMime, deletedAt: null, eventTs })
+          );
+          const prevObj = await c.env.SPIKE_BUCKET.get(`spike/${senderId}/latest.json`);
+          const prev = prevObj ? ((await prevObj.json().catch(() => null)) as { eventTs?: number } | null) : null;
+          if (!prev || typeof prev.eventTs !== 'number' || prev.eventTs <= eventTs) {
             await c.env.SPIKE_BUCKET.put(
               `spike/${senderId}/latest.json`,
-              JSON.stringify({ r2Key, contentType: downloaded.contentType, byteLength: downloaded.bytes.byteLength })
+              JSON.stringify({ rid, r2Key, contentType: detectedMime, byteLength: downloaded.bytes.byteLength, eventTs })
             );
-            console.log(JSON.stringify({ event: 'spike_r2_uploaded', r2Key }));
           }
         }
+      }
+
+      if (c.env.SPIKE_BUCKET && !messageFailed) {
+        await c.env.SPIKE_BUCKET.put(processedKey, JSON.stringify({ midHash, completedAt: Date.now() }));
       }
     }
   }
@@ -381,6 +426,13 @@ app.get('/media/r/:token', async (c) => {
   const claims = await verifyReplayToken(token, c.env.MEDIA_SIGNING_SECRET_v1);
   if (!claims) {
     return c.text('Unauthorized', 401);
+  }
+
+  const metaObj = await c.env.SPIKE_BUCKET.get(`spike/${claims.uid}/meta/${claims.rid}.json`);
+  if (!metaObj) return c.text('Not Found', 404);
+  const meta = (await metaObj.json().catch(() => null)) as { userId?: string; deletedAt?: string | null } | null;
+  if (!meta || meta.userId !== claims.uid || meta.deletedAt !== null) {
+    return c.text('Not Found', 404);
   }
 
   const r2Key = `spike/${claims.uid}/${claims.rid}`;

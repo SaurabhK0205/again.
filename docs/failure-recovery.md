@@ -5,7 +5,9 @@
 
 ---
 
-## 1. Architecture: Single-Store Durable Inbox in Supabase PostgreSQL
+## 1. Architecture: Single-Store Durable Inbox in Supabase PostgreSQL (Planned P0)
+
+> **Phase 0 Spike Note:** `src/node-spike.ts` currently processes webhooks synchronously using Backblaze B2 `spike/processed/{midHash}.json` idempotency markers; the Supabase `webhook_events` table and `FOR UPDATE SKIP LOCKED` RPCs below are **planned for P0**.
 
 By dropping Cloudflare Queues and running a Node.js + Hono server, **there is no webhook-to-queue dual-write problem**. Supabase PostgreSQL `webhook_events` is the single source of truth:
 
