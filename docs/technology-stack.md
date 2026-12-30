@@ -1,42 +1,34 @@
 # Technology Stack & Backend Decision — again.
 
-**Verification Date:** 2026-12-20  
-**Recommendation:** **Cloudflare Workers-native TypeScript (no Express/Fastify)** + **Cloudflare Queues** + **Cloudflare R2** + **Supabase PostgreSQL (`@supabase/supabase-js` over HTTPS)**.
+**Updated:** 2026-12-29  
+**Recommendation:** **Node.js (v24+) + TypeScript + Hono** + **Backblaze B2 (S3-compatible)** + **Supabase PostgreSQL (`@supabase/supabase-js` over HTTPS)**.
 
 ---
 
-## 1. FastAPI (Python) vs. Node.js / TypeScript Comparison
+## 1. Why Cloudflare Workers / R2 Was Dropped
 
-| Dimension | FastAPI + Python (on Workers / Pyodide) | FastAPI + Python (External Compute e.g. Render/Fly) | Workers-Native TypeScript (Recommended) |
-| :--- | :--- | :--- | :--- |
-| **Runtime Compatibility** | Runs via Pyodide (Wasm) + `workers.asgi`; 128 MB RAM & 64 MiB bundle limit; no C-extensions without Wasm wheels; cold starts of hundreds of ms. | Full CPython compatibility, but requires managing a separate container/VM outside Cloudflare. | Native V8 isolate; <5ms cold starts; 0 external servers; full Web Standards (`fetch`, `Request`, `Response`, `WebCrypto`, `Streams`). |
-| **Cloudflare Integration** | Partial; Python bindings exist for R2/KV/Queues, but ecosystem & typing lag JS/TS. | None natively; must call R2 via S3 HTTP and cannot bind directly to Queues/Workers. | First-class native bindings (`env.AUDIO_BUCKET`, `env.INGEST_QUEUE`, `wrangler` types). |
-| **Media Handling** | Memory-tight (128 MB includes Pyodide + FastAPI + audio buffer). | Easy with `httpx` + `boto3`, but incurs egress/latency hops to R2. | Streaming `Response.body` directly into `R2Bucket.put()` with minimal memory footprint. |
-| **Webhook Support** | Works via `workers.asgi`, adds ASGI translation overhead. | Standard FastAPI routes, but slower cold starts on free/hobby containers. | Direct `fetch(request, env, ctx)` handler; Web Crypto `crypto.subtle` HMAC-SHA256 verification. |
-| **Database Connectivity** | `psycopg2` fails (no raw Linux sockets); must use HTTP/PostgREST or Hyperdrive. | Direct Postgres or `supabase-py`. | `@supabase/supabase-js` over HTTPS (PostgREST) — stateless, zero TCP pool exhaustion. |
-| **Background Jobs** | Requires Cloudflare Queues or external Celery/RQ worker. | Requires Redis/Postgres worker + separate worker process. | Native Cloudflare Queues consumer in the same Worker project. |
-| **Testing** | `pytest` + Wasm parity gaps if running on Pyodide. | `pytest` (excellent), requires Docker/local Postgres. | `vitest` + `@cloudflare/vitest-pool-workers` (runs inside real `workerd` runtime) + real Postgres CI tests. |
-| **Developer Experience** | Friction between local CPython and Pyodide Wasm behavior. | Familiar, but splits infra across Cloudflare + external host. | Single language (TS), single deploy (`wrangler deploy`), matches Reeler TS experience. |
-| **Deployment Complexity** | Medium (Pyodide bundling quirks). | High (2 platforms: Cloudflare + Render/Fly + secrets sync). | Low (single Worker deployment, `wrangler.jsonc` environments). |
-| **Operational Costs** | Workers Paid ($5/mo) for Queue/CPU. | Workers ($0-5/mo) + External Compute ($7+/mo for always-on). | **$0/mo** dev/staging; **$5/mo** Workers Paid when Queue/CPU scale requires it. |
-| **Long-term Maintainability** | Risky due to Pyodide runtime constraints. | Good, but unnecessary two-platform split. | High: minimal dependencies, strict TypeScript, zero server OS maintenance. |
+- Cloudflare R2 requires a payment card on file even for its 10 GB free tier.
+- `again.` is a personal-circle product (founder + friends), not a high-scale viral SaaS.
+- Moving to **Node.js + TypeScript + Hono** with **Backblaze B2** (10 GB free forever, **no credit card required**, full S3-compatible API) eliminates card-gated infrastructure and removes edge-runtime limits (128 MB RAM, 10ms Free CPU, `FixedLengthStream` quirks).
 
 ---
 
-## 2. Why Workers-Native TypeScript (Without Express/Fastify)
+## 2. Node.js + TypeScript (Hono) vs. FastAPI (Python)
 
-1. **No External Compute Needed:** `again.` does **not** transcode audio, run FFmpeg, or run Whisper/AI. Validating headers (magic bytes for `.m4a`/`.mp4`/`.aac`/`.wav`/`.ogg`), checking file size (<= 16 MB initial cap), computing SHA-256 (`crypto.DigestStream` / `crypto.subtle.digest`), streaming to R2, and querying Supabase over HTTPS are all native V8/WebCrypto operations.
-2. **Avoid Framework Bloat:** Express (`node:http` compatibility layer) adds unnecessary abstraction inside a Cloudflare Worker. Either a tiny zero-dependency URL/method router (`URLPattern` / `switch` on `pathname`) or **Hono** (~14 KB, Web-Standard `Request`/`Response` native, zero Node polyfills) is ideal.
-   - **Recommendation:** **Hono** (or a minimal typed router) for clean middleware composition (HMAC verification, request ID, error boundary) with near-zero overhead.
-3. **Avoid Hybrid Architectures:** Keeping API ingress, Queue consumer, and R2 media proxy in one TypeScript Worker codebase avoids cross-cloud latency, duplicate secret management, and container cold-start/sleep issues.
+| Dimension | FastAPI + Python | Node.js + TypeScript (Hono) (Recommended) |
+| :--- | :--- | :--- |
+| **Runtime & Memory** | Standard CPython; comfortable memory on any container/VPS. | Node.js v24+ native `--experimental-strip-types` or `tsc`; low memory footprint, fast startup. |
+| **Media & S3 Integration** | `httpx` + `boto3`. | Native `fetch` + `node:crypto` streaming SHA-256 (`crypto.createHash`) + `@aws-sdk/client-s3` (or `aws4fetch`) for Backblaze B2. |
+| **Database Connectivity** | `supabase-py` or `asyncpg`. | `@supabase/supabase-js` over HTTPS (matches Reeler patterns). |
+| **Background Jobs** | Requires Celery/RQ or DB polling. | Single-process async worker draining Supabase `webhook_events` via `FOR UPDATE SKIP LOCKED` (no Redis/Queues needed). |
+| **Testing & DX** | `pytest`. | `vitest` + real PostgreSQL concurrency tests; matches existing TypeScript/Node.js experience in Reeler. |
 
 ---
 
-## 3. Tooling & Quality Stack (Pre-Approved Standards)
+## 3. Tooling & Quality Stack
 
-- **Language:** TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`).
+- **Runtime:** Node.js `>=24.0.0`, TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`).
+- **Framework:** Hono (lightweight, standard Web `Request`/`Response` APIs, portable across Node/Render/Fly/self-hosted).
 - **Linting & Formatting:** ESLint (`typescript-eslint`) + Prettier.
-- **Testing:**
-  - Unit & Worker runtime tests: `vitest` + `@cloudflare/vitest-pool-workers` (tests R2 bindings, Queue producers/consumers, HMAC verification in `workerd`).
-  - Database concurrency tests: Real PostgreSQL (`postgres:16-alpine` in GitHub Actions) for `FOR UPDATE SKIP LOCKED` / sequential ID allocation / atomic quota checks.
+- **Testing:** `vitest` + real PostgreSQL (`postgres:16-alpine` in GitHub Actions) for atomic RPC/lease concurrency tests.
 - **Security:** `npm audit --audit-level=high`, CodeQL, `X-Hub-Signature-256` fail-closed verification, secret redaction in logs.

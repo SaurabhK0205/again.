@@ -14,10 +14,10 @@
 | Account & Page Prerequisites | **VERIFIED** | Requires an Instagram Professional (Business or Creator) account linked to a Facebook Page, plus a Meta App subscribed to the `messages` webhook field. ([Meta IG Messaging Docs](https://developers.facebook.com/docs/messenger-platform/instagram)) |
 | Webhook Signature Verification | **VERIFIED** | Meta signs `POST` webhook payloads with `X-Hub-Signature-256` (HMAC-SHA256 using App Secret) and `GET` verification uses `hub.mode=subscribe` + `hub.verify_token`. |
 | Receive Direct Voice/Audio Attachment | **VERIFIED** | Incoming audio messages arrive in `entry[].messaging[].message.attachments[]` with `type: "audio"` and `payload.url`. Supported formats: `aac`, `m4a`, `wav`, `mp4` (max 25 MB). |
-| Receive **Forwarded** Voice Note | **PARTIALLY VERIFIED / BLOCKED** | Meta docs confirm `type: "audio"` for direct audio messages, **but** Meta's platform applies structural restrictions to forwarded/shared media (e.g., missing `media_id` or fallback structures on certain shares). Whether forwarding a voice note *from another DM thread* to the bot delivers a downloadable `payload.url` vs. a restricted share reference is **UNVERIFIED** without a live Meta App + IG test account. |
-| Download Original Audio Binary | **PARTIALLY VERIFIED** | `payload.url` is a temporary Meta CDN/Graph URL that expires quickly (often ~5 minutes) and may require Bearer/Page token auth or redirect handling. Must be downloaded immediately in background processing. |
+| Receive **Forwarded** Voice Note | **VERIFIED (2026-12-29)** | Tested live (`@sybaurabh` → `@again.staging`): forwarding a voice note from another 1:1 DM delivers `attachments[].type === "audio"` with `lookaside.fbsbx.com` URL and downloads cleanly (`200 OK`, `23,445 B`, `ogg` magic bytes). |
+| Download Original Audio Binary | **VERIFIED (2026-12-29)** | `lookaside.fbsbx.com` requires `Authorization: Bearer <TOKEN>` on hop 0 **and** a non-edge `User-Agent` (e.g. `curl/8.14.1`), otherwise it redirects (`302`) to a `www.facebook.com` HTML login wall. Meta serves both `.m4a` (`ftyp`) and `.ogg` (`OggS`) with `Content-Type: video/mp4`, so magic-byte detection is mandatory. |
 | Distinguish Voice Note vs. Generic Audio | **UNVERIFIED** | Unlike WhatsApp (`audio.voice: true`), Instagram Messaging API webhook docs only document `type: "audio"` without a documented `voice: true` boolean. |
-| Outbound Audio Replay (`type: "audio"`) | **VERIFIED** | `POST /<PAGE_ID>/messages` (or `graph.instagram.com/<IG_ID>/messages`) accepts `message.attachment: { type: "audio", payload: { url: "https://..." } }`. Public HTTPS URL required at send time (short-lived signed R2 URL or Worker proxy token URL works). |
+| Outbound Audio Replay (`type: "audio"`) | **VERIFIED (2026-12-30)** | `POST /<IG_ID>/messages` accepts `m4a`/`mp4` (`200 OK`, playable in IG DM), **but rejects `.ogg` (`#100`)**. For `.ogg` forwarded voice notes, `again.` preserves the original `.ogg` in Backblaze B2 and generates a `.m4a` (`aac`) compatibility copy via `ffmpeg` at ingestion time. |
 | 24-Hour Messaging Window | **VERIFIED** | Outbound messages are permitted **only within 24 hours** of the user's last incoming message. Outside 24h, Meta returns Error Code `10` (`subcode 2018278`). `HUMAN_AGENT` tag must **not** be used for automated reminders. |
 | App Review (`instagram_manage_messages`) | **BLOCKED / UNVERIFIED** | Standard Access restricts messaging to app roles (Admin/Developer/Tester). Public launch requires Meta App Review with screencast, privacy policy, and data deletion callback. |
 
@@ -44,17 +44,9 @@ If Instagram blocks or strips audio from forwarded voice notes, the fallback UX 
 
 ---
 
-## 3. Cloudflare Hosting Feasibility
+## 3. Hosting & Storage Feasibility (Updated 2026-12-29)
 
-| Requirement | Cloudflare Capability | Verdict |
-| :--- | :--- | :--- |
-| Webhook Verification & Signature Check | Workers (`crypto.subtle` HMAC-SHA256) | **VERIFIED — Ideal fit** |
-| Async Media Download & R2 Upload | Cloudflare Queues consumer (Paid: up to 5 min CPU, 128 MB RAM) | **VERIFIED — Fits audio <= 16 MB** |
-| Object Storage & Signed Playback | Cloudflare R2 (`env.BUCKET` binding + `aws4fetch` presigned URLs or Worker streaming proxy) | **VERIFIED — Ideal fit ($0 egress)** |
-| PostgreSQL Metadata | Supabase via `@supabase/supabase-js` (PostgREST over HTTPS) | **VERIFIED — No TCP pooling issues** |
-| Audio Validation & Hashing | Pure JS/TS header magic-byte check + `crypto.subtle.digest('SHA-256', ...)` | **VERIFIED — No FFmpeg/Python needed for MVP** |
-
-**Free Tier Caveat:** Workers Free has a **10ms CPU limit** per invocation and **10,000 Queues operations/day** (Queues actually require **Workers Paid $5/mo** for production queue consumers/higher CPU). See `docs/cloudflare-architecture.md` for exact limits.
+Cloudflare Workers & R2 were dropped because R2 requires a payment card on file even for the free tier. Target stack is **Node.js (v24+) + TypeScript + Hono** + **Backblaze B2** (`10 GB` free forever, no credit card required, S3-compatible) + **Supabase PostgreSQL**.
 
 ---
 

@@ -26,8 +26,9 @@
 | R2 upload | Original bytes preserved | SHA-256 & byte-size verification | **Pending** |
 | Replay authorization | Unauthorized / expired / wrong-user rejected | Test output (`401`/`403`/`404`) | **Pending** |
 | Deletion | Recording no longer playable immediately | `/media/r/:token` returns `404` post-delete | **Pending** |
-| Forwarded voice note | Usable audio attachment received | Real Instagram DM forward test | **Blocked** |
-| Outbound replay | Recipient can play audio in IG DM | Real Instagram Send API test | **Blocked** |
+| Forwarded voice note | Usable audio attachment received | Real Instagram DM forward test (`2026-12-29`: `200 OK`, `23,445 B`, `ogg`) | **Passed** |
+| Direct voice note | Usable audio attachment received | Real Instagram DM direct test (`2026-12-29`: `200 OK`, `29,028 B`, `mp4/m4a`) | **Passed** |
+| Outbound replay | Recipient can play audio in IG DM | Real Instagram Send API test (`2026-12-30`: `200 OK` on `.m4a` & `.ogg`→`.m4a` compatibility copy from Backblaze B2) | **Passed** |
 
 ---
 

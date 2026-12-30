@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "again-spike-staging",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  }
+  // Enable after activating R2 in Cloudflare Dashboard:
+  // "r2_buckets": [
+  //   { "binding": "SPIKE_BUCKET", "bucket_name": "again-spike-staging" }
+  // ]
+}
