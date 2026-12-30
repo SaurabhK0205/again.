@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+early_access: false
+
+tone_instructions: "Be concise, technical, and rigorous. Flag AI slop and boilerplate. Reject em-dashes. Focus on webhook security, fenced database leases, magic-byte validation, signed replay revocation, and secret hygiene."
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "^main$"
+      - "^staging$"
+
+  auto_approvals:
+    enabled: false
+
+  tools:
+    actionlint:
+      enabled: true
+    ast-grep:
+      enabled: true
+      essential_rules: true
+    biome:
+      enabled: true
+
+  path_filters:
+    - "!node_modules/**"
+    - "!dist/**"
+    - "!build/**"
+    - "!package-lock.json"
+    - "!.git/**"
+
+  path_instructions:
+    - path: "src/**"
+      instructions: |
+        - Fail closed on X-Hub-Signature-256 verification against raw request bytes.
+        - Never log audio bytes, temporary Meta URLs, /media/r/:token values, tokens, or secrets.
+        - Validate audio magic bytes rather than trusting Content-Type headers.
+        - Enforce user_id ownership and deleted_at IS NULL on every recording read/replay/delete.
+        - Never add AI transcription, speaker identification, or behavioral tracking.
+    - path: "{supabase/migrations/**,schema.sql}"
+      instructions: |
+        - Every migration in supabase/migrations/ must be mirrored in root schema.sql and TypeScript types in the same PR.
+    - path: "**"
+      instructions: |
+        - Never permit secrets, tokens, keys, or .env files to be committed.
+
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - "**/CLAUDE.md"
+      - "**/AGENTS.md"
+
+chat:
+  auto_reply: false

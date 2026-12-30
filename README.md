@@ -8,21 +8,22 @@
 
 ## Current Project Phase
 
-**Phase 0 — Architecture & Feasibility Baseline (Pre-Implementation)**
+**Phase 0 — Instagram Feasibility Verified (Ingestion) / Architecture Pivot**
 
-- Application development has **not** started, and `again.` is **not** production-ready.
-- Instagram Messaging API integration has **not** been tested live yet.
-- **Primary Unresolved Blocker:** Whether Instagram Messaging API delivers a downloadable audio attachment when a user **forwards** a voice note from another 1:1 DM thread to the bot account. Verifying this via a minimal staging spike (`docs/instagram-feasibility-spike.md`) is the immediate next milestone once test credentials are provisioned.
+- **Verified Live (2026-12-29):** Both **direct** (`mp4/m4a`, 29,028 B) and **forwarded** (`ogg`, 23,445 B) Instagram voice notes deliver `attachments[].type === 'audio'` with a downloadable `lookaside.fbsbx.com` URL when fetched with `Authorization: Bearer` + a non-edge `User-Agent`.
+- **Verified Live (2026-12-30):** End-to-end **Outbound Replay** passed (`200 OK` on direct `.m4a` and `.ogg` -> `.m4a` compatibility copy served from Backblaze B2 via `/media/r/:token`).
+- **Cloudflare Workers & R2 Dropped:** Removed from the target architecture because Cloudflare R2 requires a payment card even for the free tier.
+- **Next Milestone:** Provision Supabase PostgreSQL and implement P0 core persistence (`webhook_events`, `recordings`, `recent`, `play`, `delete`).
 
 ---
 
-## Proposed Architecture Direction
+## Target Architecture Direction
 
-- **Edge / API / Queue Consumer:** Cloudflare Workers-native TypeScript + Hono
-- **Durable Async Ingestion:** Cloudflare Queues + 1-minute Workers Cron reconciliation
-- **Audio Storage:** Cloudflare R2 (private bucket, original audio preserved, no permanent public URLs)
-- **Database & Durable State:** Supabase PostgreSQL (`@supabase/supabase-js` over HTTPS)
-- **Testing:** Vitest + `@cloudflare/vitest-pool-workers` + PostgreSQL concurrency tests
+- **Backend Runtime:** Node.js (v24+) + TypeScript + Hono (portable HTTP server)
+- **Durable Async Processing:** Supabase PostgreSQL `webhook_events` inbox with `FOR UPDATE SKIP LOCKED` leases
+- **Audio Storage:** Backblaze B2 (10 GB free forever, no credit card required, S3-compatible API, private bucket)
+- **Database:** Supabase PostgreSQL (`@supabase/supabase-js` over HTTPS)
+- **Testing:** Vitest + PostgreSQL concurrency tests
 
 ---
 
@@ -32,7 +33,6 @@
 - [Product Requirements (PRD)](docs/PRD.md)
 - [Platform Feasibility](docs/feasibility.md)
 - [Technology Stack](docs/technology-stack.md)
-- [Cloudflare Architecture](docs/cloudflare-architecture.md)
 - [System Architecture](docs/architecture.md)
 - [Database Design](docs/database-design.md)
 - [Failure Recovery & Queue Reconciliation](docs/failure-recovery.md)
