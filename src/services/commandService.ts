@@ -59,7 +59,14 @@ export class CommandService {
           await this.repo.markStorageDeletionFailed(row.id, row.attempts, msg.slice(0, 120)).catch(() => {});
         }
       }
-      return { allDrained: failed === 0 && batchCount < batchLimit };
+      if (failed > 0) {
+        return { allDrained: false };
+      }
+      if (batchCount < batchLimit) {
+        return { allDrained: true };
+      }
+      const remaining = await this.repo.listPendingStorageDeletions(1);
+      return { allDrained: remaining.length === 0 };
     } finally {
       this.drainingDeletions = false;
     }

@@ -211,6 +211,42 @@ describe('CommandService P0 commands', () => {
       'AG-0001 has been removed from your vault. Storage cleanup is queued.'
     );
   });
+
+  it('reports permanent deletion when an exact batch of 20 rows drains with 0 remaining', async () => {
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const deleteObject = vi.fn().mockResolvedValue(undefined);
+    const twentyRows = Array.from({ length: 20 }, (_, idx) => ({
+      id: `del-${idx}`,
+      orig_key: `v1/u/r-${idx}.orig.m4a`,
+      replay_key: `v1/u/r-${idx}.orig.m4a`,
+      attempts: 0,
+      last_error: null,
+      created_at: '2026-12-30T10:00:00Z',
+    }));
+    const repo = {
+      deleteAllRecordingsAtomic: vi.fn().mockResolvedValue(20),
+      listPendingStorageDeletions: vi.fn().mockResolvedValueOnce(twentyRows).mockResolvedValueOnce([]),
+      completeStorageDeletion: vi.fn().mockResolvedValue(undefined),
+      markStorageDeletionFailed: vi.fn(),
+    } as any;
+
+    const svc = new CommandService(
+      repo,
+      { deleteObject } as any,
+      { sendTextReply, sendAudioReply: vi.fn() } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+
+    await svc.handleCommand(makeUser(), 'ig-bot-1', 'confirm delete all', '2026-12-30T10:05:00Z');
+    expect(deleteObject).toHaveBeenCalledTimes(20);
+    expect(repo.listPendingStorageDeletions).toHaveBeenCalledTimes(2);
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-123',
+      'All your saved recordings have been permanently deleted.'
+    );
+  });
 });
 
 describe('Hono app routes (webhook + /media/r/:token)', () => {

@@ -69,13 +69,72 @@ export class B2Storage {
   }
 
   async deleteObject(key: string): Promise<void> {
-    const res = await this.client.fetch(this.objectUrl(key), {
-      method: 'DELETE',
+    const cleanKey = key.replace(/^\/+/, '');
+    const listUrl = `${this.baseUrl}?versions&prefix=${encodeURIComponent(cleanKey)}`;
+    const listRes = await this.client.fetch(listUrl, {
+      method: 'GET',
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok && res.status !== 204 && res.status !== 404) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`B2 DELETE ${key} failed (${res.status}): ${errText.slice(0, 200)}`);
+
+    if (!listRes.ok) {
+      const errText = await listRes.text().catch(() => '');
+      throw new Error(`B2 LIST VERSIONS ${cleanKey} failed (${listRes.status}): ${errText.slice(0, 200)}`);
+    }
+
+    const xml = await listRes.text();
+    const versionIds = extractMatchingVersionIds(xml, cleanKey);
+
+    if (versionIds.length === 0) {
+      const res = await this.client.fetch(this.objectUrl(cleanKey), {
+        method: 'DELETE',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok && res.status !== 204 && res.status !== 404) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`B2 DELETE ${cleanKey} failed (${res.status}): ${errText.slice(0, 200)}`);
+      }
+      return;
+    }
+
+    for (const versionId of versionIds) {
+      const delUrl =
+        versionId === 'null'
+          ? this.objectUrl(cleanKey)
+          : `${this.objectUrl(cleanKey)}?versionId=${encodeURIComponent(versionId)}`;
+      const res = await this.client.fetch(delUrl, {
+        method: 'DELETE',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok && res.status !== 204 && res.status !== 404) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`B2 DELETE ${cleanKey} (${versionId}) failed (${res.status}): ${errText.slice(0, 200)}`);
+      }
     }
   }
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+}
+
+function extractMatchingVersionIds(xml: string, targetKey: string): string[] {
+  const ids: string[] = [];
+  const blockRe = /<(?:Version|DeleteMarker)>([\s\S]*?)<\/(?:Version|DeleteMarker)>/g;
+  for (const match of xml.matchAll(blockRe)) {
+    const block = match[1] ?? '';
+    const keyMatch = /<Key>([\s\S]*?)<\/Key>/.exec(block);
+    const verMatch = /<VersionId>([\s\S]*?)<\/VersionId>/.exec(block);
+    if (!keyMatch?.[1] || !verMatch?.[1]) continue;
+    const key = unescapeXml(keyMatch[1]);
+    const versionId = unescapeXml(verMatch[1]);
+    if (key === targetKey && versionId) {
+      ids.push(versionId);
+    }
+  }
+  return ids;
 }
