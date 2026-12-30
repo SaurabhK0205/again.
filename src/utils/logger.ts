@@ -12,7 +12,7 @@ function sanitizeValue(val: unknown): unknown {
   if (val && typeof val === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val)) {
-      if (/secret|token|password|key|url/i.test(k) && !/key_?id|r2_?key|orig_?key|replay_?key/i.test(k)) {
+      if (/secret|token|password|key|url/i.test(k) && !/^key_?id$/i.test(k)) {
         out[k] = '[REDACTED]';
       } else {
         out[k] = sanitizeValue(v);
