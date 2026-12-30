@@ -4,14 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "start": "node --experimental-strip-types src/server.ts",
+    "dev": "node --env-file=.env --watch --experimental-strip-types src/server.ts",
     "lint": "node --check scripts/nemotron-pr-review.mjs && node --check scripts/pr-review-router.mjs && tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",
+    "@supabase/supabase-js": "^2.121.0",
     "aws4fetch": "^1.0.20",
     "hono": "^4.7.10"
   },
