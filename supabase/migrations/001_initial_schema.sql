@@ -166,7 +166,7 @@ DECLARE
 BEGIN
   UPDATE webhook_events w
   SET status = 'processing',
-      lease_token = v_token,
+      lease_token = gen_random_uuid(),
       lease_expires_at = now() + make_interval(secs => p_lease_seconds),
       attempts = w.attempts + 1,
       updated_at = now()
@@ -195,8 +195,6 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-DECLARE
-  v_token uuid := gen_random_uuid();
 BEGIN
   -- Mark events that exceeded max attempts as terminal failed and strip temporary mediaUrl
   UPDATE webhook_events
@@ -225,7 +223,7 @@ BEGIN
   )
   UPDATE webhook_events w
   SET status = 'processing',
-      lease_token = v_token,
+      lease_token = gen_random_uuid(),
       lease_expires_at = now() + make_interval(secs => p_lease_seconds),
       attempts = w.attempts + 1,
       updated_at = now()
@@ -448,14 +446,13 @@ BEGIN
       storage_used_bytes = GREATEST(0, u.storage_used_bytes - t.bytes),
       updated_at = now()
   FROM totals t
-  WHERE u.id = p_user_id;
-
-  GET DIAGNOSTICS v_count = ROW_COUNT;
+  WHERE u.id = p_user_id
+  RETURNING t.cnt INTO v_count;
 
   INSERT INTO audit_events (user_id, action, recording_code)
   VALUES (p_user_id, 'delete_all', NULL);
 
-  RETURN v_count;
+  RETURN COALESCE(v_count, 0);
 END;
 $$;
 
@@ -472,6 +469,8 @@ AS $$
 DECLARE
   v_count integer;
 BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext(p_rate_key));
+
   DELETE FROM rate_limit_events
   WHERE rate_key = p_rate_key
     AND created_at < now() - make_interval(secs => p_window_seconds);

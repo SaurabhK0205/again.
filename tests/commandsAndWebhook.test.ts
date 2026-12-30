@@ -182,15 +182,12 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     } as any;
 
     const storage = {
-      getObject: vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(new Uint8Array([1, 2, 3, 4]), {
-            status: 200,
-            headers: { 'content-length': '4' },
-          })
-        )
-        .mockResolvedValueOnce(new Response('Upstream Error', { status: 503 })),
+      getObject: vi.fn().mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'content-length': '4' },
+        })
+      ),
       headObject: vi.fn(),
     } as any;
 
@@ -238,8 +235,6 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
 
     const mediaDeleted = await app.request(`/media/r/${token}`);
     expect(mediaDeleted.status).toBe(404);
-
-    // Next call returns 503 from B2, but getRecordingForReplay mocked only twice -> add 3rd mock
   });
 
   it('returns 502 when B2 upstream returns a non-2xx status', async () => {
