@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { bodyLimit } from 'hono/body-limit';
 import type { B2Storage } from './b2.ts';
 import { parseInstagramWebhook } from './channels/instagram/webhook.ts';
 import type { Repository } from './db/repository.ts';
@@ -36,18 +35,15 @@ export function createApp(deps: AppDependencies): Hono {
     return c.text('Forbidden', 403);
   });
 
-  app.post(
-    '/api/instagram/webhook',
-    bodyLimit({
-      maxSize: 1024 * 1024,
-      onError: (c) => c.text('Payload Too Large', 413),
-    }),
-    async (c) => {
+  app.post('/api/instagram/webhook', async (c) => {
     if (!deps.metaAppSecret) {
       return c.text('App secret not configured', 503);
     }
 
-    const rawBody = Buffer.from(await c.req.arrayBuffer());
+    const rawBody = await readRawBodyWithLimit(c.req.raw, 1024 * 1024);
+    if (!rawBody) {
+      return c.text('Payload Too Large', 413);
+    }
     const sigHeader = c.req.header('x-hub-signature-256');
     if (!verifyMetaSignature(rawBody, sigHeader, deps.metaAppSecret)) {
       logEvent('warn', 'webhook_invalid_signature');
@@ -164,4 +160,29 @@ export function createApp(deps: AppDependencies): Hono {
   });
 
   return app;
+}
+
+async function readRawBodyWithLimit(req: Request, maxBytes: number): Promise<Buffer | null> {
+  const contentLength = Number(req.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return null;
+  }
+  if (!req.body) {
+    return Buffer.alloc(0);
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
 }

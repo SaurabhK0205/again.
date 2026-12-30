@@ -37,6 +37,7 @@ export function isAllowedMetaMediaHost(hostname: string): boolean {
     host === 'lookaside.fbsbx.com' ||
     host.endsWith('.fbsbx.com') ||
     host.endsWith('.fbcdn.net') ||
+    host === 'cdninstagram.com' ||
     host.endsWith('.cdninstagram.com')
   );
 }
