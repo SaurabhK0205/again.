@@ -102,6 +102,16 @@ CREATE TABLE IF NOT EXISTS rate_limit_events (
 CREATE INDEX IF NOT EXISTS idx_rate_limit_key_created
   ON rate_limit_events (rate_key, created_at DESC);
 
+-- 6. Durable Storage Deletion Queue (Backblaze B2 Cleanup Outbox)
+CREATE TABLE IF NOT EXISTS storage_deletions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  orig_key text NOT NULL,
+  replay_key text NOT NULL,
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- ============================================================================
 -- Row Level Security Lockdown (Service Role Only)
 -- ============================================================================
@@ -111,8 +121,9 @@ ALTER TABLE recordings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rate_limit_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage_deletions ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON TABLE users, recordings, webhook_events, audit_events, rate_limit_events FROM anon, authenticated;
+REVOKE ALL ON TABLE users, recordings, webhook_events, audit_events, rate_limit_events, storage_deletions FROM anon, authenticated;
 
 -- ============================================================================
 -- Atomic RPCs
@@ -187,11 +198,12 @@ AS $$
 DECLARE
   v_token uuid := gen_random_uuid();
 BEGIN
-  -- Mark events that exceeded max attempts as terminal failed
+  -- Mark events that exceeded max attempts as terminal failed and strip temporary mediaUrl
   UPDATE webhook_events
   SET status = 'failed',
       lease_token = NULL,
       lease_expires_at = NULL,
+      payload_meta = payload_meta - 'mediaUrl',
       error_code = COALESCE(error_code, 'max_attempts_exceeded'),
       updated_at = now()
   WHERE status = 'processing'
@@ -239,6 +251,10 @@ BEGIN
   SET status = p_status,
       lease_token = NULL,
       lease_expires_at = NULL,
+      payload_meta = CASE
+        WHEN p_status IN ('completed', 'failed', 'failed_expired') THEN payload_meta - 'mediaUrl'
+        ELSE payload_meta
+      END,
       error_code = p_error_code,
       updated_at = now()
   WHERE id = p_event_id
@@ -310,13 +326,17 @@ BEGIN
 
   v_total_bytes := p_size_bytes + CASE WHEN p_replay_key <> p_orig_key THEN p_replay_size_bytes ELSE 0 END;
 
-  IF v_user.recording_count >= v_user.max_recordings
-     OR (v_user.storage_used_bytes + v_total_bytes) > v_user.storage_quota_bytes THEN
-    RETURN QUERY SELECT 'quota_exceeded'::text, NULL::uuid, NULL::text;
+  IF v_user.recording_count >= v_user.max_recordings THEN
+    RETURN QUERY SELECT 'quota_exceeded_count'::text, NULL::uuid, NULL::text;
     RETURN;
   END IF;
 
-  v_code := 'AG-' || lpad(v_user.next_recording_seq::text, 4, '0');
+  IF (v_user.storage_used_bytes + v_total_bytes) > v_user.storage_quota_bytes THEN
+    RETURN QUERY SELECT 'quota_exceeded_bytes'::text, NULL::uuid, NULL::text;
+    RETURN;
+  END IF;
+
+  v_code := 'AG-' || lpad(v_user.next_recording_seq::text, GREATEST(4, length(v_user.next_recording_seq::text)), '0');
 
   INSERT INTO recordings (
     user_id, code, source_mid, orig_key, replay_key, content_sha256,
@@ -382,10 +402,60 @@ BEGIN
       updated_at = now()
   WHERE id = p_user_id;
 
+  INSERT INTO storage_deletions (orig_key, replay_key)
+  VALUES (v_rec.orig_key, v_rec.replay_key);
+
   INSERT INTO audit_events (user_id, action, recording_code)
   VALUES (p_user_id, 'delete', v_rec.code);
 
   RETURN QUERY SELECT true, v_rec.orig_key, v_rec.replay_key;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION delete_all_recordings_atomic(
+  p_user_id uuid,
+  p_before_ts timestamptz
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_count integer := 0;
+BEGIN
+  WITH target AS (
+    UPDATE recordings
+    SET deleted_at = now(),
+        updated_at = now()
+    WHERE user_id = p_user_id
+      AND deleted_at IS NULL
+      AND created_at <= p_before_ts
+    RETURNING id, orig_key, replay_key, size_bytes, replay_size_bytes
+  ),
+  enqueued AS (
+    INSERT INTO storage_deletions (orig_key, replay_key)
+    SELECT orig_key, replay_key FROM target
+  ),
+  totals AS (
+    SELECT
+      count(*)::integer AS cnt,
+      COALESCE(sum(size_bytes + CASE WHEN replay_key <> orig_key THEN replay_size_bytes ELSE 0 END), 0)::bigint AS bytes
+    FROM target
+  )
+  UPDATE users u
+  SET recording_count = GREATEST(0, u.recording_count - t.cnt),
+      storage_used_bytes = GREATEST(0, u.storage_used_bytes - t.bytes),
+      updated_at = now()
+  FROM totals t
+  WHERE u.id = p_user_id;
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+
+  INSERT INTO audit_events (user_id, action, recording_code)
+  VALUES (p_user_id, 'delete_all', NULL);
+
+  RETURN v_count;
 END;
 $$;
 
@@ -427,5 +497,6 @@ REVOKE ALL ON FUNCTION
   complete_webhook_event(uuid, uuid, text, text),
   create_recording_atomic(uuid, text, text, text, text, text, text, bigint, bigint),
   delete_recording_atomic(uuid, text),
+  delete_all_recordings_atomic(uuid, timestamptz),
   check_rate_limit(text, integer, integer)
 FROM PUBLIC, anon, authenticated;

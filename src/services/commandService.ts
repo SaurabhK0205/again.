@@ -27,12 +27,40 @@ export class CommandService {
     this.publicBaseUrl = publicBaseUrl;
   }
 
-  async handleCommand(user: UserRow, igAccountId: string, rawText: string): Promise<void> {
+  private async sendTextOrThrow(igAccountId: string, recipientId: string, text: string): Promise<void> {
+    const res = await this.ig.sendTextReply(igAccountId, recipientId, text);
+    if (!res.ok && (res.status === 429 || res.status >= 500)) {
+      throw new Error(`ig_send_failed_${res.status}`);
+    }
+  }
+
+  async drainStorageDeletions(): Promise<void> {
+    const pending = await this.repo.listPendingStorageDeletions(20);
+    for (const row of pending) {
+      try {
+        await this.storage.deleteObject(row.orig_key);
+        if (row.replay_key && row.replay_key !== row.orig_key) {
+          await this.storage.deleteObject(row.replay_key);
+        }
+        await this.repo.completeStorageDeletion(row.id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.repo.markStorageDeletionFailed(row.id, row.attempts + 1, msg.slice(0, 120)).catch(() => {});
+      }
+    }
+  }
+
+  async handleCommand(
+    user: UserRow,
+    igAccountId: string,
+    rawText: string,
+    eventCreatedAt?: string
+  ): Promise<void> {
     const text = rawText.trim();
     const lower = text.toLowerCase();
 
     if (lower === 'help' || lower === 'hi' || lower === 'hello' || lower === 'start') {
-      await this.ig.sendTextReply(
+      await this.sendTextOrThrow(
         igAccountId,
         user.platform_user_id,
         [
@@ -50,7 +78,7 @@ export class CommandService {
     if (lower === 'recent') {
       const clips = await this.repo.listRecentRecordings(user.id, 5);
       if (clips.length === 0) {
-        await this.ig.sendTextReply(
+        await this.sendTextOrThrow(
           igAccountId,
           user.platform_user_id,
           'No saved voice notes yet. Forward or send a voice note here to save your first one.'
@@ -62,24 +90,24 @@ export class CommandService {
         const date = c.created_at.slice(0, 10);
         return `${c.code}: ${label} (${date})`;
       });
-      await this.ig.sendTextReply(igAccountId, user.platform_user_id, lines.join('\n'));
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, lines.join('\n'));
       return;
     }
 
     if (lower.startsWith('play ')) {
       const code = text.slice(5).trim().toUpperCase();
       if (!CODE_RE.test(code)) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, 'Send "play AG-0001" with a valid recording ID.');
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "play AG-0001" with a valid recording ID.');
         return;
       }
       const rec = await this.repo.getRecordingByCode(user.id, code);
       if (!rec) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
         return;
       }
       const token = signReplayToken(rec.id, user.id, this.signingSecret, 120, 'v1');
       if (!token) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, 'Replay is temporarily unavailable.');
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Replay is temporarily unavailable.');
         return;
       }
       const replayUrl = `${this.publicBaseUrl.replace(/\/+$/, '')}/media/r/${token}`;
@@ -87,14 +115,14 @@ export class CommandService {
       if (res.ok) {
         await this.repo.recordAuditEvent(user.id, 'replay', rec.code);
       } else {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, `Could not send ${rec.code} right now.`);
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Could not send ${rec.code} right now.`);
       }
       return;
     }
 
     if (lower.startsWith('delete all')) {
       if (lower === 'delete all') {
-        await this.ig.sendTextReply(
+        await this.sendTextOrThrow(
           igAccountId,
           user.platform_user_id,
           'This will permanently delete all your saved recordings. Reply "confirm delete all" to proceed.'
@@ -105,30 +133,25 @@ export class CommandService {
     }
 
     if (lower === 'confirm delete all') {
-      const keys = await this.repo.listAllActiveRecordingKeys(user.id);
-      for (const k of keys) {
-        await this.storage.deleteObject(k.orig_key);
-        if (k.replay_key !== k.orig_key) {
-          await this.storage.deleteObject(k.replay_key);
-        }
-      }
-      await this.repo.deleteAllUserRecordings(user.id);
-      await this.ig.sendTextReply(igAccountId, user.platform_user_id, 'All your saved recordings have been permanently deleted.');
+      const cutoff = eventCreatedAt ?? new Date().toISOString();
+      await this.repo.deleteAllRecordingsAtomic(user.id, cutoff);
+      await this.drainStorageDeletions();
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'All your saved recordings have been permanently deleted.');
       return;
     }
 
     if (lower.startsWith('delete ')) {
       const code = text.slice(7).trim().toUpperCase();
       if (!CODE_RE.test(code)) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, 'Send "delete AG-0001" with a valid recording ID.');
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "delete AG-0001" with a valid recording ID.');
         return;
       }
       const rec = await this.repo.getRecordingByCode(user.id, code);
       if (!rec) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
         return;
       }
-      await this.ig.sendTextReply(
+      await this.sendTextOrThrow(
         igAccountId,
         user.platform_user_id,
         `Permanently delete ${rec.code}? This cannot be undone. Reply "confirm delete ${rec.code}" to proceed.`
@@ -139,23 +162,20 @@ export class CommandService {
     if (lower.startsWith('confirm delete ')) {
       const code = text.slice('confirm delete '.length).trim().toUpperCase();
       if (!CODE_RE.test(code)) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, 'Send "confirm delete AG-0001" with a valid recording ID.');
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "confirm delete AG-0001" with a valid recording ID.');
         return;
       }
       const result = await this.repo.deleteRecordingAtomic(user.id, code);
       if (!result.deleted) {
-        await this.ig.sendTextReply(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
         return;
       }
-      if (result.orig_key) await this.storage.deleteObject(result.orig_key);
-      if (result.replay_key && result.replay_key !== result.orig_key) {
-        await this.storage.deleteObject(result.replay_key);
-      }
-      await this.ig.sendTextReply(igAccountId, user.platform_user_id, `${code} has been permanently deleted.`);
+      await this.drainStorageDeletions();
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, `${code} has been permanently deleted.`);
       return;
     }
 
-    await this.ig.sendTextReply(
+    await this.sendTextOrThrow(
       igAccountId,
       user.platform_user_id,
       'Forward or send a voice note to save it, or type "help" for commands.'

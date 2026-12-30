@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { B2Storage } from './b2.ts';
 import { parseInstagramWebhook } from './channels/instagram/webhook.ts';
 import type { Repository } from './db/repository.ts';
@@ -35,7 +36,13 @@ export function createApp(deps: AppDependencies): Hono {
     return c.text('Forbidden', 403);
   });
 
-  app.post('/api/instagram/webhook', async (c) => {
+  app.post(
+    '/api/instagram/webhook',
+    bodyLimit({
+      maxSize: 1024 * 1024,
+      onError: (c) => c.text('Payload Too Large', 413),
+    }),
+    async (c) => {
     if (!deps.metaAppSecret) {
       return c.text('App secret not configured', 503);
     }
@@ -124,6 +131,14 @@ export function createApp(deps: AppDependencies): Hono {
         status: 416,
         headers: { 'Content-Range': `bytes */${head.contentLength}` },
       });
+    }
+    if (!b2Res.ok) {
+      await b2Res.body?.cancel().catch(() => {});
+      logEvent('error', 'media_replay_upstream_error', {
+        recordingCode: rec.code,
+        status: b2Res.status,
+      });
+      return c.text('Bad Gateway', 502);
     }
 
     const headers = new Headers();

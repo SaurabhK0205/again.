@@ -57,9 +57,16 @@ export interface WebhookEventRow {
 }
 
 export interface CreateRecordingResult {
-  outcome: 'created' | 'duplicate_mid' | 'duplicate_hash' | 'quota_exceeded' | 'user_not_found';
+  outcome: 'created' | 'duplicate_mid' | 'duplicate_hash' | 'quota_exceeded_bytes' | 'quota_exceeded_count' | 'user_not_found';
   recording_id: string | null;
   code: string | null;
+}
+
+export interface StorageDeletionRow {
+  id: string;
+  orig_key: string;
+  replay_key: string;
+  attempts: number;
 }
 
 export interface DeleteRecordingResult {

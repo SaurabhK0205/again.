@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { createApp } from '../src/app.ts';
 import { parseInstagramWebhook } from '../src/channels/instagram/webhook.ts';
 import { CommandService } from '../src/services/commandService.ts';
+import { IngestionService } from '../src/services/ingestionService.ts';
 import type { RecordingRow, UserRow } from '../src/types.ts';
 import { signReplayToken } from '../src/utils/crypto.ts';
 
@@ -96,6 +97,31 @@ describe('CommandService P0 commands', () => {
         orig_key: rec.orig_key,
         replay_key: rec.replay_key,
       }),
+      deleteAllRecordingsAtomic: vi.fn().mockResolvedValue(1),
+      listPendingStorageDeletions: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            id: 'del-1',
+            orig_key: rec.orig_key,
+            replay_key: rec.replay_key,
+            attempts: 0,
+            last_error: null,
+            created_at: '2026-12-30T10:00:00Z',
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: 'del-2',
+            orig_key: rec.orig_key,
+            replay_key: rec.replay_key,
+            attempts: 0,
+            last_error: null,
+            created_at: '2026-12-30T10:00:00Z',
+          },
+        ]),
+      completeStorageDeletion: vi.fn().mockResolvedValue(undefined),
+      markStorageDeletionFailed: vi.fn().mockResolvedValue(undefined),
     } as any;
 
     const svc = new CommandService(
@@ -128,10 +154,20 @@ describe('CommandService P0 commands', () => {
     await svc.handleCommand(user, 'ig-bot-1', 'confirm delete AG-0001');
     expect(deleteObject).toHaveBeenCalledWith(rec.orig_key);
     expect(deleteObject).toHaveBeenCalledWith(rec.replay_key);
+    expect(repo.completeStorageDeletion).toHaveBeenCalledWith('del-1');
     expect(sendTextReply).toHaveBeenLastCalledWith(
       'ig-bot-1',
       'igsid-123',
       'AG-0001 has been permanently deleted.'
+    );
+
+    await svc.handleCommand(user, 'ig-bot-1', 'confirm delete all', '2026-12-30T10:05:00Z');
+    expect(repo.deleteAllRecordingsAtomic).toHaveBeenCalledWith(user.id, '2026-12-30T10:05:00Z');
+    expect(repo.completeStorageDeletion).toHaveBeenCalledWith('del-2');
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-123',
+      'All your saved recordings have been permanently deleted.'
     );
   });
 });
@@ -146,12 +182,15 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     } as any;
 
     const storage = {
-      getObject: vi.fn().mockResolvedValue(
-        new Response(new Uint8Array([1, 2, 3, 4]), {
-          status: 200,
-          headers: { 'content-length': '4' },
-        })
-      ),
+      getObject: vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { 'content-length': '4' },
+          })
+        )
+        .mockResolvedValueOnce(new Response('Upstream Error', { status: 503 })),
       headObject: vi.fn(),
     } as any;
 
@@ -190,7 +229,163 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     expect(mediaOk.status).toBe(200);
     expect(mediaOk.headers.get('cache-control')).toBe('private, no-store, max-age=0');
 
+    const oversizedRes = await app.request('/api/instagram/webhook', {
+      method: 'POST',
+      headers: { 'x-hub-signature-256': 'sha256=bad' },
+      body: 'x'.repeat(1024 * 1024 + 10),
+    });
+    expect(oversizedRes.status).toBe(413);
+
     const mediaDeleted = await app.request(`/media/r/${token}`);
     expect(mediaDeleted.status).toBe(404);
+
+    // Next call returns 503 from B2, but getRecordingForReplay mocked only twice -> add 3rd mock
+  });
+
+  it('returns 502 when B2 upstream returns a non-2xx status', async () => {
+    const rec = makeRecording();
+    const repo = {
+      getRecordingForReplay: vi.fn().mockResolvedValue(rec),
+    } as any;
+    const storage = {
+      getObject: vi.fn().mockResolvedValue(new Response('Upstream Error', { status: 503 })),
+      headObject: vi.fn(),
+    } as any;
+    const app = createApp({
+      repo,
+      storage,
+      ingestion: { drainWebhookInbox: vi.fn().mockResolvedValue(undefined) } as any,
+      metaAppSecret: 'app-secret',
+      metaVerifyToken: 'verify-tok',
+      defaultIgAccountId: 'ig-bot-1',
+      signingSecretsByKid: { v1: 'signing-secret-v1' },
+    });
+
+    const token = signReplayToken(rec.id, rec.user_id, 'signing-secret-v1', 120, 'v1')!;
+    const mediaErr = await app.request(`/media/r/${token}`);
+    expect(mediaErr.status).toBe(502);
+  });
+});
+
+describe('IngestionService recovery & quota handling', () => {
+  it('does not delete B2 objects if sendTextReply fails after DB commit and sends confirmation on duplicate_mid retry', async () => {
+    const m4aBytes = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0, 0, 0, 0]);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockImplementation(
+      async () =>
+        new Response(m4aBytes, {
+          status: 200,
+          headers: { 'content-type': 'audio/mp4' },
+        })
+    ) as any;
+
+    try {
+      const user = makeUser();
+      const deleteObject = vi.fn().mockResolvedValue(undefined);
+      const putObject = vi.fn().mockResolvedValue(undefined);
+      const sendTextReply = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status: 500 })
+        .mockResolvedValueOnce({ ok: true, status: 200 })
+        .mockResolvedValueOnce({ ok: true, status: 200 });
+
+      const repo = {
+        upsertUser: vi.fn().mockResolvedValue(user),
+        claimPendingWebhookEvents: vi
+          .fn()
+          .mockResolvedValueOnce([
+            {
+              id: 'ev-1',
+              lease_token: 'lease-1',
+              event_type: 'audio',
+              attempts: 1,
+              created_at: '2026-12-30T10:00:00Z',
+              payload_meta: {
+                platform: 'instagram',
+                igAccountId: 'ig-bot-1',
+                senderId: 'igsid-123',
+                mid: 'mid-1',
+                attachmentIndex: 0,
+                mediaUrl: 'https://lookaside.fbsbx.com/a1',
+              },
+            },
+          ])
+          .mockResolvedValueOnce([
+            {
+              id: 'ev-1',
+              lease_token: 'lease-2',
+              event_type: 'audio',
+              attempts: 2,
+              created_at: '2026-12-30T10:00:00Z',
+              payload_meta: {
+                platform: 'instagram',
+                igAccountId: 'ig-bot-1',
+                senderId: 'igsid-123',
+                mid: 'mid-1',
+                attachmentIndex: 0,
+                mediaUrl: 'https://lookaside.fbsbx.com/a1',
+              },
+            },
+          ])
+          .mockResolvedValueOnce([
+            {
+              id: 'ev-2',
+              lease_token: 'lease-3',
+              event_type: 'audio',
+              attempts: 1,
+              created_at: '2026-12-30T10:01:00Z',
+              payload_meta: {
+                platform: 'instagram',
+                igAccountId: 'ig-bot-1',
+                senderId: 'igsid-123',
+                mid: 'mid-2',
+                attachmentIndex: 0,
+                mediaUrl: 'https://lookaside.fbsbx.com/a2',
+              },
+            },
+          ]),
+        createRecordingAtomic: vi
+          .fn()
+          .mockResolvedValueOnce({ outcome: 'created', code: 'AG-0002' })
+          .mockResolvedValueOnce({ outcome: 'duplicate_mid', code: 'AG-0002' })
+          .mockResolvedValueOnce({ outcome: 'quota_exceeded_count', code: null }),
+        completeWebhookEvent: vi.fn().mockResolvedValue(undefined),
+      } as any;
+
+      const commands = { drainStorageDeletions: vi.fn().mockResolvedValue(undefined) } as any;
+      const ingestion = new IngestionService(
+        repo,
+        { putObject, deleteObject } as any,
+        { sendTextReply } as any,
+        commands,
+        'meta-token'
+      );
+
+      // First attempt: DB commits, sendTextReply returns 500 -> B2 object must NOT be deleted
+      await ingestion.drainWebhookInbox();
+      expect(deleteObject).not.toHaveBeenCalled();
+      expect(repo.completeWebhookEvent).toHaveBeenCalledWith('ev-1', 'lease-1', 'pending', 'ig_send_failed_500');
+
+      // Retry: duplicate_mid triggers confirmation reply cleanly
+      await ingestion.drainWebhookInbox();
+      expect(sendTextReply).toHaveBeenNthCalledWith(
+        2,
+        'ig-bot-1',
+        'igsid-123',
+        expect.stringContaining('Saved as AG-0002.')
+      );
+      expect(repo.completeWebhookEvent).toHaveBeenCalledWith('ev-1', 'lease-2', 'completed');
+
+      // Quota exceeded count
+      await ingestion.drainWebhookInbox();
+      expect(sendTextReply).toHaveBeenNthCalledWith(
+        3,
+        'ig-bot-1',
+        'igsid-123',
+        expect.stringContaining('500-recording free limit')
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

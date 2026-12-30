@@ -30,10 +30,21 @@ export class IngestionService {
     this.metaAccessToken = metaAccessToken;
   }
 
+  private async sendTextOrThrow(igAccountId: string, recipientId: string, text: string): Promise<void> {
+    const res = await this.ig.sendTextReply(igAccountId, recipientId, text);
+    if (!res.ok && (res.status === 429 || res.status >= 500)) {
+      throw new Error(`ig_send_failed_${res.status}`);
+    }
+  }
+
   async drainWebhookInbox(): Promise<void> {
     if (this.draining) return;
     this.draining = true;
     try {
+      await this.commands.drainStorageDeletions().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        logEvent('error', 'storage_deletion_drain_failed', { error: msg });
+      });
       const events = await this.repo.claimPendingWebhookEvents(20, 120);
       for (const ev of events) {
         if (!ev.lease_token) continue;
@@ -41,7 +52,12 @@ export class IngestionService {
           if (ev.event_type === 'audio') {
             await this.processAudioEvent(ev.id, ev.lease_token, ev.payload_meta as unknown as IncomingAudioPayload);
           } else if (ev.event_type === 'command') {
-            await this.processCommandEvent(ev.id, ev.lease_token, ev.payload_meta as unknown as IncomingCommandPayload);
+            await this.processCommandEvent(
+              ev.id,
+              ev.lease_token,
+              ev.created_at,
+              ev.payload_meta as unknown as IncomingCommandPayload
+            );
           } else {
             await this.repo.completeWebhookEvent(ev.id, ev.lease_token, 'completed');
           }
@@ -49,6 +65,16 @@ export class IngestionService {
           const msg = err instanceof Error ? err.message : String(err);
           logEvent('error', 'webhook_event_failed', { eventId: ev.id, error: msg });
           const isExpired = msg.includes('download-failed-403') || msg.includes('download-failed-410') || msg.includes('html-login-wall');
+          if (isExpired && ev.event_type === 'audio') {
+            const payload = ev.payload_meta as unknown as IncomingAudioPayload;
+            await this.ig
+              .sendTextReply(
+                payload.igAccountId,
+                payload.senderId,
+                'I could not retrieve that audio before the link expired. Please send it again.'
+              )
+              .catch(() => {});
+          }
           const status = isExpired ? 'failed_expired' : ev.attempts >= 5 ? 'failed' : 'pending';
           await this.repo.completeWebhookEvent(ev.id, ev.lease_token, status, msg.slice(0, 80)).catch(() => {});
         }
@@ -58,9 +84,14 @@ export class IngestionService {
     }
   }
 
-  private async processCommandEvent(eventId: string, leaseToken: string, payload: IncomingCommandPayload): Promise<void> {
+  private async processCommandEvent(
+    eventId: string,
+    leaseToken: string,
+    eventCreatedAt: string,
+    payload: IncomingCommandPayload
+  ): Promise<void> {
     const user = await this.repo.upsertUser(payload.platform, payload.senderId);
-    await this.commands.handleCommand(user, payload.igAccountId, payload.text);
+    await this.commands.handleCommand(user, payload.igAccountId, payload.text, eventCreatedAt);
     await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
   }
 
@@ -70,7 +101,7 @@ export class IngestionService {
     const magic = detectAudioMagic(bytes);
 
     if (magic.kind === 'unknown') {
-      await this.ig.sendTextReply(
+      await this.sendTextOrThrow(
         payload.igAccountId,
         payload.senderId,
         'That attachment is not a supported audio format.'
@@ -85,6 +116,7 @@ export class IngestionService {
     let replayKey = origKey;
     let replayBytes = bytes;
     let replayMime = magic.mime;
+    let dbCommitted = false;
 
     await this.storage.putObject(origKey, bytes, magic.mime);
 
@@ -109,35 +141,45 @@ export class IngestionService {
         replaySizeBytes: replayBytes.byteLength,
       });
 
-      if (result.outcome !== 'created') {
+      if (result.outcome === 'created') {
+        dbCommitted = true;
+      } else {
         await this.storage.deleteObject(origKey).catch(() => {});
         if (replayKey !== origKey) await this.storage.deleteObject(replayKey).catch(() => {});
       }
 
-      if (result.outcome === 'created' && result.code) {
-        await this.ig.sendTextReply(
+      if ((result.outcome === 'created' || result.outcome === 'duplicate_mid') && result.code) {
+        await this.sendTextOrThrow(
           payload.igAccountId,
           payload.senderId,
           `Saved as ${result.code}. Reply "play ${result.code}" anytime to hear it again.`
         );
       } else if (result.outcome === 'duplicate_hash' && result.code) {
-        await this.ig.sendTextReply(
+        await this.sendTextOrThrow(
           payload.igAccountId,
           payload.senderId,
           `Already saved as ${result.code}.`
         );
-      } else if (result.outcome === 'quota_exceeded') {
-        await this.ig.sendTextReply(
+      } else if (result.outcome === 'quota_exceeded_bytes') {
+        await this.sendTextOrThrow(
           payload.igAccountId,
           payload.senderId,
           'Your vault has reached its 250 MB free limit. Existing recordings are safe, but new saves are paused until you delete older clips.'
+        );
+      } else if (result.outcome === 'quota_exceeded_count') {
+        await this.sendTextOrThrow(
+          payload.igAccountId,
+          payload.senderId,
+          'Your vault has reached its 500-recording free limit. Existing recordings are safe, but new saves are paused until you delete older clips.'
         );
       }
 
       await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
     } catch (err) {
-      await this.storage.deleteObject(origKey).catch(() => {});
-      if (replayKey !== origKey) await this.storage.deleteObject(replayKey).catch(() => {});
+      if (!dbCommitted) {
+        await this.storage.deleteObject(origKey).catch(() => {});
+        if (replayKey !== origKey) await this.storage.deleteObject(replayKey).catch(() => {});
+      }
       throw err;
     }
   }

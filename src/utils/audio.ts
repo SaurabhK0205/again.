@@ -42,13 +42,24 @@ export function isAllowedMetaMediaHost(hostname: string): boolean {
 }
 
 export function isPrivateOrLoopbackIp(ip: string): boolean {
-  const lower = ip.toLowerCase().replace(/^::ffff:/, '');
-  if (lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) {
-    return true;
+  const family = isIP(ip);
+  if (family === 0) return true;
+
+  const lower = ip.toLowerCase();
+  if (family === 6) {
+    if (lower.startsWith('::ffff:')) {
+      return isPrivateOrLoopbackIp(lower.slice('::ffff:'.length));
+    }
+    if (lower === '::1' || lower === '::') return true;
+    const firstHextet = parseInt(lower.split(':')[0] || '0', 16);
+    if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    return false;
   }
+
   const parts = lower.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return isIP(ip) !== 0;
+    return true;
   }
   const [a, b] = parts as [number, number, number, number];
   if (a === 0 || a === 10 || a === 127) return true;

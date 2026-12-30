@@ -59,9 +59,9 @@ export function verifyReplayToken(
   const parts = token.split('.');
   if (parts.length !== 4 || parts[0] !== 'v1') return null;
   const kid = parts[1];
-  if (!kid) return null;
+  if (!kid || !Object.hasOwn(secretsByKid, kid)) return null;
   const secret = secretsByKid[kid];
-  if (!secret) return null;
+  if (typeof secret !== 'string' || !secret) return null;
 
   const signingInput = `${parts[0]}.${kid}.${parts[2]}`;
   const expectedSig = createHmac('sha256', secret).update(signingInput).digest('base64url');

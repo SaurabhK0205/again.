@@ -4,6 +4,7 @@ import type {
   DeleteRecordingResult,
   Platform,
   RecordingRow,
+  StorageDeletionRow,
   UserRow,
   WebhookEventRow,
   WebhookEventType,
@@ -152,36 +153,35 @@ export class Repository {
     return data[0] as DeleteRecordingResult;
   }
 
-  async listAllActiveRecordingKeys(userId: string): Promise<{ orig_key: string; replay_key: string }[]> {
-    const { data, error } = await this.db
-      .from('recordings')
-      .select('orig_key, replay_key')
-      .eq('user_id', userId)
-      .is('deleted_at', null);
-    if (error) throw new Error(`listAllActiveRecordingKeys failed: ${error.message}`);
-    return (data ?? []) as { orig_key: string; replay_key: string }[];
+  async deleteAllRecordingsAtomic(userId: string, beforeIso: string): Promise<void> {
+    const { error } = await this.db.rpc('delete_all_recordings_atomic', {
+      p_user_id: userId,
+      p_before_ts: beforeIso,
+    });
+    if (error) throw new Error(`deleteAllRecordingsAtomic failed: ${error.message}`);
   }
 
-  async deleteAllUserRecordings(userId: string): Promise<void> {
-    const { error: recErr } = await this.db
-      .from('recordings')
-      .update({ deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-      .eq('user_id', userId)
-      .is('deleted_at', null);
-    if (recErr) throw new Error(`deleteAllUserRecordings failed: ${recErr.message}`);
+  async listPendingStorageDeletions(limit = 20): Promise<StorageDeletionRow[]> {
+    const { data, error } = await this.db
+      .from('storage_deletions')
+      .select('id, orig_key, replay_key, attempts')
+      .order('created_at', { ascending: true })
+      .limit(limit);
+    if (error) throw new Error(`listPendingStorageDeletions failed: ${error.message}`);
+    return (data ?? []) as StorageDeletionRow[];
+  }
 
-    const { error: usrErr } = await this.db
-      .from('users')
-      .update({ recording_count: 0, storage_used_bytes: 0, updated_at: new Date().toISOString() })
-      .eq('id', userId);
-    if (usrErr) throw new Error(`resetUserCounters failed: ${usrErr.message}`);
+  async completeStorageDeletion(id: string): Promise<void> {
+    const { error } = await this.db.from('storage_deletions').delete().eq('id', id);
+    if (error) throw new Error(`completeStorageDeletion failed: ${error.message}`);
+  }
 
-    const { error: audErr } = await this.db.from('audit_events').insert({
-      user_id: userId,
-      action: 'delete_all',
-      recording_code: null,
-    });
-    if (audErr) throw new Error(`audit delete_all failed: ${audErr.message}`);
+  async markStorageDeletionFailed(id: string, attempts: number, lastError: string): Promise<void> {
+    const { error } = await this.db
+      .from('storage_deletions')
+      .update({ attempts: attempts + 1, last_error: lastError.slice(0, 120) })
+      .eq('id', id);
+    if (error) throw new Error(`markStorageDeletionFailed failed: ${error.message}`);
   }
 
   async recordAuditEvent(userId: string, action: 'save' | 'replay' | 'delete' | 'delete_all', code?: string): Promise<void> {

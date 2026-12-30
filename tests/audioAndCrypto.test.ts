@@ -28,6 +28,10 @@ describe('crypto & webhook signature helpers', () => {
     expect(verifyReplayToken(token!, { v2: 'secret-v2' })).toBeNull();
     const expired = signReplayToken('rec-1', 'user-1', 'secret-v1', -10, 'v1');
     expect(verifyReplayToken(expired!, { v1: 'secret-v1' })).toBeNull();
+
+    // Prototype keys must return null instead of throwing
+    expect(verifyReplayToken('v1.__proto__.eyJyaWQiOiIxIn0.c2ln', { v1: 'secret-v1' })).toBeNull();
+    expect(verifyReplayToken('v1.constructor.eyJyaWQiOiIxIn0.c2ln', { v1: 'secret-v1' })).toBeNull();
   });
 });
 
@@ -54,6 +58,10 @@ describe('audio validation & SSRF guards', () => {
     expect(isPrivateOrLoopbackIp('169.254.169.254')).toBe(true);
     expect(isPrivateOrLoopbackIp('10.0.0.5')).toBe(true);
     expect(isPrivateOrLoopbackIp('::1')).toBe(true);
+    expect(isPrivateOrLoopbackIp('fc00::1')).toBe(true);
+    expect(isPrivateOrLoopbackIp('fe80::1')).toBe(true);
+    expect(isPrivateOrLoopbackIp('::ffff:127.0.0.1')).toBe(true);
+    expect(isPrivateOrLoopbackIp('2606:4700:4700::1111')).toBe(false);
     expect(isPrivateOrLoopbackIp('157.240.22.35')).toBe(false);
   });
 });
