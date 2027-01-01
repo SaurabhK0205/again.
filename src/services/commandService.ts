@@ -125,9 +125,10 @@ export class CommandService {
     rawText: string,
     eventCreatedAt?: string,
     eventId?: string,
-    cachedFavoriteOutcome?: boolean
+    cachedFavoriteOutcome?: boolean,
+    cachedFavoriteCode?: string
   ): Promise<void> {
-    const text = rawText.trim();
+    const text = rawText.trim().replace(/\s+/g, ' ');
     const lower = text.toLowerCase();
 
     if (lower === 'help' || lower === 'hi' || lower === 'hello' || lower === 'start') {
@@ -195,30 +196,77 @@ export class CommandService {
       return;
     }
 
-    if (lower.startsWith('favorite ')) {
-      const code = text.slice('favorite '.length).trim().toUpperCase();
-      if (!CODE_RE.test(code)) {
-        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "favorite AG-0001" with a valid recording ID.');
+    if (lower === 'favorite' || lower === 'favourite') {
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        'Send "favorite AG-0001" or "favorite mom" to toggle favorite.'
+      );
+      return;
+    }
+
+    if (lower.startsWith('favorite ') || lower.startsWith('favourite ')) {
+      const rawTarget = text.slice(text.indexOf(' ') + 1).trim();
+      if (!rawTarget) {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'Send "favorite AG-0001" or "favorite mom" to toggle favorite.'
+        );
         return;
       }
-      let isFavorite: boolean;
-      if (typeof cachedFavoriteOutcome === 'boolean') {
-        isFavorite = cachedFavoriteOutcome;
+
+      if (typeof cachedFavoriteOutcome === 'boolean' && cachedFavoriteCode) {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          cachedFavoriteOutcome
+            ? `${cachedFavoriteCode} added to favorites.`
+            : `${cachedFavoriteCode} removed from favorites.`
+        );
+        return;
+      }
+
+      let targetCode: string;
+      if (CODE_RE.test(rawTarget)) {
+        targetCode = rawTarget.toUpperCase();
       } else {
-        const res = await this.repo.toggleFavorite(user.id, code);
-        if (!res.found) {
-          await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+        const matches = await this.repo.findRecordingsByLabel(user.id, rawTarget, 10);
+        if (matches.length === 0) {
+          await this.sendTextOrThrow(igAccountId, user.platform_user_id, `No recordings found for "${rawTarget}".`);
           return;
         }
-        isFavorite = res.is_favorite;
-        if (eventId) {
-          await this.repo.saveWebhookCommandMeta(eventId, { favoriteOutcome: isFavorite });
+        if (matches.length > 1) {
+          const listLines = matches.slice(0, 5).map((c) => this.formatClipLine(c));
+          await this.sendTextOrThrow(
+            igAccountId,
+            user.platform_user_id,
+            [
+              `Found ${matches.length} clips for "${rawTarget}":`,
+              ...listLines,
+              `Reply with an ID (e.g. "favorite ${matches[0]!.code}").`,
+            ].join('\n')
+          );
+          return;
         }
+        targetCode = matches[0]!.code;
+      }
+
+      const res = await this.repo.toggleFavorite(user.id, targetCode);
+      if (!res.found) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${targetCode} was not found.`);
+        return;
+      }
+      if (eventId) {
+        await this.repo.saveWebhookCommandMeta(eventId, {
+          favoriteOutcome: res.is_favorite,
+          favoriteCode: targetCode,
+        });
       }
       await this.sendTextOrThrow(
         igAccountId,
         user.platform_user_id,
-        isFavorite ? `${code} added to favorites.` : `${code} removed from favorites.`
+        res.is_favorite ? `${targetCode} added to favorites.` : `${targetCode} removed from favorites.`
       );
       return;
     }

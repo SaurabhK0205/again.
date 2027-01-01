@@ -352,7 +352,7 @@ describe('CommandService P0 commands', () => {
     expect(sendTextReply.mock.calls[0]?.[2].length).toBeLessThanOrEqual(900);
     expect(sendTextReply.mock.calls[1]?.[2]).toContain('AG-0010');
 
-    await svc.handleCommand(user, 'ig-bot-1', 'favorite AG-0001', undefined, 'ev-fav', true);
+    await svc.handleCommand(user, 'ig-bot-1', 'favorite AG-0001', undefined, 'ev-fav', true, 'AG-0001');
     expect(repo.toggleFavorite).not.toHaveBeenCalled();
     expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0001 added to favorites.');
 
@@ -362,6 +362,37 @@ describe('CommandService P0 commands', () => {
       'igsid-123',
       'Sent 2 of 6 clips for "A". Use "search A" to list all.'
     );
+  });
+
+  it('supports case-insensitive commands, UK favourite spelling, and favorite by label', async () => {
+    const rec = makeRecording({ id: 'r1', code: 'AG-0002', person_label: 'test1' });
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const repo = {
+      findRecordingsByLabel: vi.fn().mockResolvedValue([rec]),
+      toggleFavorite: vi
+        .fn()
+        .mockResolvedValueOnce({ found: true, is_favorite: true })
+        .mockResolvedValueOnce({ found: true, is_favorite: false }),
+      saveWebhookCommandMeta: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    const svc = new CommandService(
+      repo,
+      {} as any,
+      { sendTextReply, sendAudioReply: vi.fn() } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+    const user = makeUser();
+
+    await svc.handleCommand(user, 'ig-bot-1', '  Favorite   test1 ', undefined, 'ev-1');
+    expect(repo.findRecordingsByLabel).toHaveBeenCalledWith(user.id, 'test1', 10);
+    expect(repo.toggleFavorite).toHaveBeenCalledWith(user.id, 'AG-0002');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0002 added to favorites.');
+
+    await svc.handleCommand(user, 'ig-bot-1', 'favourite ag-0002', undefined, 'ev-2');
+    expect(repo.toggleFavorite).toHaveBeenLastCalledWith(user.id, 'ag-0002'.toUpperCase());
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0002 removed from favorites.');
   });
 });
 
