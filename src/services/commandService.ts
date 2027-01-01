@@ -228,8 +228,13 @@ export class CommandService {
       }
 
       let targetCode: string;
+      let targetLabel: string | null = null;
       if (CODE_RE.test(rawTarget)) {
         targetCode = rawTarget.toUpperCase();
+        const existing = await this.repo.getRecordingByCode(user.id, targetCode);
+        if (existing) {
+          targetLabel = existing.person_label ?? existing.title ?? null;
+        }
       } else {
         const matches = await this.repo.findRecordingsByLabel(user.id, rawTarget, 10);
         if (matches.length === 0) {
@@ -250,6 +255,7 @@ export class CommandService {
           return;
         }
         targetCode = matches[0]!.code;
+        targetLabel = matches[0]!.person_label ?? matches[0]!.title ?? null;
       }
 
       const res = await this.repo.toggleFavorite(user.id, targetCode);
@@ -257,16 +263,17 @@ export class CommandService {
         await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${targetCode} was not found.`);
         return;
       }
+      const displayTarget = targetLabel ? `${targetLabel} (${targetCode})` : targetCode;
       if (eventId) {
         await this.repo.saveWebhookCommandMeta(eventId, {
           favoriteOutcome: res.is_favorite,
-          favoriteCode: targetCode,
+          favoriteCode: displayTarget,
         });
       }
       await this.sendTextOrThrow(
         igAccountId,
         user.platform_user_id,
-        res.is_favorite ? `${targetCode} added to favorites.` : `${targetCode} removed from favorites.`
+        res.is_favorite ? `${displayTarget} added to favorites.` : `${displayTarget} removed from favorites.`
       );
       return;
     }

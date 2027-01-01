@@ -1,15 +1,10 @@
+import { strToU8, zipSync } from 'fflate';
 import { Hono } from 'hono';
 import type { B2Storage } from './b2.ts';
 import { parseInstagramWebhook } from './channels/instagram/webhook.ts';
 import type { Repository } from './db/repository.ts';
 import type { IngestionService } from './services/ingestionService.ts';
-import {
-  safeEqual,
-  signReplayToken,
-  verifyExportToken,
-  verifyMetaSignature,
-  verifyReplayToken,
-} from './utils/crypto.ts';
+import { safeEqual, verifyExportToken, verifyMetaSignature, verifyReplayToken } from './utils/crypto.ts';
 import { logEvent } from './utils/logger.ts';
 
 export interface AppDependencies {
@@ -177,43 +172,64 @@ export function createApp(deps: AppDependencies): Hono {
     }
 
     const recordings = await deps.repo.listAllActiveRecordings(claims.uid);
-    const baseUrl = (deps.publicBaseUrl ?? new URL(c.req.url).origin).replace(/\/+$/, '');
-    const selected =
-      Object.hasOwn(deps.signingSecretsByKid, 'v1') && deps.signingSecretsByKid.v1
-        ? (['v1', deps.signingSecretsByKid.v1] as const)
-        : Object.entries(deps.signingSecretsByKid).find(([, v]) => typeof v === 'string' && v.length > 0);
+    const MAX_EXPORT_BYTES = 100 * 1024 * 1024;
+    const zipEntries: Record<string, Uint8Array> = {};
+    const metadata: Array<Record<string, unknown>> = [];
+    let totalBytes = 0;
 
-    if (!selected) {
-      return c.text('Signing secret not configured', 503);
-    }
-    const [signingKid, signingSecret] = selected;
+    for (const rec of recordings) {
+      if (totalBytes + rec.size_bytes > MAX_EXPORT_BYTES) {
+        return c.text('Export exceeds 100 MB limit', 413);
+      }
+      const b2Res = await deps.storage.getObject(rec.orig_key);
+      if (!b2Res.ok) {
+        await b2Res.body?.cancel().catch(() => {});
+        logEvent('error', 'vault_export_upstream_error', { recordingCode: rec.code, status: b2Res.status });
+        return c.text('Bad Gateway', 502);
+      }
+      const rawBytes = new Uint8Array(await b2Res.arrayBuffer());
+      totalBytes += rawBytes.byteLength;
+      if (totalBytes > MAX_EXPORT_BYTES) {
+        return c.text('Export exceeds 100 MB limit', 413);
+      }
 
-    const items = recordings.map((rec) => {
-      const replayToken = signReplayToken(rec.id, claims.uid, signingSecret, 120, signingKid);
-      return {
+      const ext = rec.orig_key.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
+      const rawLabel = (rec.person_label ?? rec.title ?? '').trim();
+      const slug = rawLabel
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40);
+      const fileName = slug ? `${rec.code}-${slug}.${ext}` : `${rec.code}.${ext}`;
+
+      zipEntries[fileName] = rawBytes;
+      metadata.push({
         code: rec.code,
         label: rec.person_label,
         title: rec.title,
         is_favorite: rec.is_favorite,
-        mime_type: rec.mime_type,
-        size_bytes: rec.replay_size_bytes,
         orig_mime_type: rec.orig_mime_type,
-        orig_size_bytes: rec.size_bytes,
+        size_bytes: rawBytes.byteLength,
         created_at: rec.created_at,
-        download_url: replayToken ? `${baseUrl}/media/r/${replayToken}` : null,
-      };
-    });
+        file: fileName,
+      });
+    }
+
+    zipEntries['metadata.json'] = strToU8(
+      JSON.stringify({ exported_at: new Date().toISOString(), count: metadata.length, recordings: metadata }, null, 2)
+    );
+
+    const zipBytes = zipSync(zipEntries, { level: 0 });
 
     logEvent('info', 'vault_export_served', {
       path: '/export/[REDACTED]',
-      count: items.length,
+      count: metadata.length,
     });
 
-    return new Response(JSON.stringify({ exported_at: new Date().toISOString(), count: items.length, recordings: items }, null, 2), {
+    return new Response(Buffer.from(zipBytes), {
       status: 200,
       headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Disposition': 'attachment; filename="again-export.json"',
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="again-export.zip"',
         'Cache-Control': 'private, no-store, max-age=0',
         'Referrer-Policy': 'no-referrer',
         'X-Content-Type-Options': 'nosniff',

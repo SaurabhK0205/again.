@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { strFromU8, unzipSync } from 'fflate';
 import { describe, it, expect, vi } from 'vitest';
 import { createApp } from '../src/app.ts';
 import { parseInstagramWebhook } from '../src/channels/instagram/webhook.ts';
@@ -256,6 +257,7 @@ describe('CommandService P0 commands', () => {
 
     const repo = {
       renameRecording: vi.fn().mockResolvedValue(rec1),
+      getRecordingByCode: vi.fn().mockResolvedValue(rec1),
       toggleFavorite: vi.fn().mockResolvedValue({ found: true, is_favorite: true }),
       searchRecordings: vi.fn().mockResolvedValue([rec2, rec1]),
       findRecordingsByLabel: vi
@@ -281,7 +283,7 @@ describe('CommandService P0 commands', () => {
     expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'Updated AG-0001 to "Mom".');
 
     await svc.handleCommand(user, 'ig-bot-1', 'favorite AG-0001');
-    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0001 added to favorites.');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'Mom (AG-0001) added to favorites.');
 
     await svc.handleCommand(user, 'ig-bot-1', 'search mom');
     expect(sendTextReply).toHaveBeenLastCalledWith(
@@ -369,6 +371,7 @@ describe('CommandService P0 commands', () => {
     const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
     const repo = {
       findRecordingsByLabel: vi.fn().mockResolvedValue([rec]),
+      getRecordingByCode: vi.fn().mockResolvedValue(rec),
       toggleFavorite: vi
         .fn()
         .mockResolvedValueOnce({ found: true, is_favorite: true })
@@ -388,11 +391,11 @@ describe('CommandService P0 commands', () => {
     await svc.handleCommand(user, 'ig-bot-1', '  Favorite   test1 ', undefined, 'ev-1');
     expect(repo.findRecordingsByLabel).toHaveBeenCalledWith(user.id, 'test1', 10);
     expect(repo.toggleFavorite).toHaveBeenCalledWith(user.id, 'AG-0002');
-    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0002 added to favorites.');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'test1 (AG-0002) added to favorites.');
 
     await svc.handleCommand(user, 'ig-bot-1', 'favourite ag-0002', undefined, 'ev-2');
     expect(repo.toggleFavorite).toHaveBeenLastCalledWith(user.id, 'ag-0002'.toUpperCase());
-    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0002 removed from favorites.');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'test1 (AG-0002) removed from favorites.');
   });
 });
 
@@ -485,14 +488,17 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     expect(mediaErr.status).toBe(502);
   });
 
-  it('serves authenticated JSON export at /export/:token with matching kid and replay size', async () => {
-    const rec = makeRecording({ person_label: 'Mom', size_bytes: 23445, replay_size_bytes: 70351 });
+  it('serves authenticated ZIP export at /export/:token containing original audio and metadata.json', async () => {
+    const rec = makeRecording({ person_label: 'Mom', size_bytes: 4, replay_size_bytes: 8 });
     const repo = {
       listAllActiveRecordings: vi.fn().mockResolvedValue([rec]),
     } as any;
+    const storage = {
+      getObject: vi.fn().mockResolvedValue(new Response(new Uint8Array([0x4f, 0x67, 0x67, 0x53]), { status: 200 })),
+    } as any;
     const app = createApp({
       repo,
-      storage: {} as any,
+      storage,
       ingestion: { drainWebhookInbox: vi.fn().mockResolvedValue(undefined) } as any,
       metaAppSecret: 'app-secret',
       metaVerifyToken: 'verify-tok',
@@ -508,18 +514,14 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     const exportToken = signExportToken(rec.user_id, 'signing-secret-v2', 900, 'v2')!;
     const res = await app.request(`/export/${exportToken}`);
     expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/zip');
     expect(res.headers.get('cache-control')).toBe('private, no-store, max-age=0');
-    const json = (await res.json()) as {
-      count: number;
-      recordings: Array<{ code: string; size_bytes: number; orig_size_bytes: number; download_url: string }>;
-    };
-    expect(json.count).toBe(1);
-    expect(json.recordings[0]?.code).toBe('AG-0001');
-    expect(json.recordings[0]?.size_bytes).toBe(70351);
-    expect(json.recordings[0]?.orig_size_bytes).toBe(23445);
-    expect(json.recordings[0]?.download_url).toMatch(/^https:\/\/again\.example\.com\/media\/r\/v1\.v2\./);
-    const tok = json.recordings[0]!.download_url.split('/media/r/')[1]!;
-    expect(verifyReplayToken(tok, { v2: 'signing-secret-v2' })?.rid).toBe(rec.id);
+
+    const files = unzipSync(new Uint8Array(await res.arrayBuffer()));
+    expect(files['AG-0001-Mom.ogg']).toEqual(new Uint8Array([0x4f, 0x67, 0x67, 0x53]));
+    const meta = JSON.parse(strFromU8(files['metadata.json']!)) as { count: number; recordings: Array<{ file: string }> };
+    expect(meta.count).toBe(1);
+    expect(meta.recordings[0]?.file).toBe('AG-0001-Mom.ogg');
   });
 });
 
