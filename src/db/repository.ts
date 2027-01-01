@@ -3,6 +3,7 @@ import type {
   CreateRecordingResult,
   DeleteRecordingResult,
   Platform,
+  RecoverAccountOutcome,
   RecordingRow,
   StorageDeletionRow,
   UserRow,
@@ -283,7 +284,7 @@ export class Repository {
 
   async recordAuditEvent(
     userId: string,
-    action: 'save' | 'replay' | 'delete' | 'delete_all' | 'export',
+    action: 'save' | 'replay' | 'delete' | 'delete_all' | 'export' | 'recovery_generated' | 'recover',
     code?: string
   ): Promise<void> {
     const { error } = await this.db.from('audit_events').insert({
@@ -310,6 +311,44 @@ export class Repository {
       .update({ payload_meta: { ...existing, ...patch }, updated_at: new Date().toISOString() })
       .eq('id', eventId);
     if (error) throw new Error(`saveWebhookCommandMeta failed: ${error.message}`);
+  }
+
+  async setRecoveryCodeAtomic(userId: string, lookupId: string, hash: string): Promise<boolean> {
+    const { data, error } = await this.db.rpc('set_recovery_code_atomic', {
+      p_user_id: userId,
+      p_lookup_id: lookupId,
+      p_hash: hash,
+    });
+    if (error) throw new Error(`setRecoveryCodeAtomic failed: ${error.message}`);
+    return Boolean(data);
+  }
+
+  async getUserByRecoveryLookupId(lookupId: string): Promise<UserRow | null> {
+    const { data, error } = await this.db
+      .from('users')
+      .select('*')
+      .eq('recovery_lookup_id', lookupId)
+      .maybeSingle();
+    if (error) throw new Error(`getUserByRecoveryLookupId failed: ${error.message}`);
+    return (data as UserRow | null) ?? null;
+  }
+
+  async recoverAccountAtomic(
+    newUserId: string,
+    newPlatform: Platform,
+    newPlatformUserId: string,
+    lookupId: string,
+    expectedHash: string
+  ): Promise<RecoverAccountOutcome> {
+    const { data, error } = await this.db.rpc('recover_account_atomic', {
+      p_new_user_id: newUserId,
+      p_new_platform: newPlatform,
+      p_new_platform_user_id: newPlatformUserId,
+      p_lookup_id: lookupId,
+      p_expected_hash: expectedHash,
+    });
+    if (error) throw new Error(`recoverAccountAtomic failed: ${error.message}`);
+    return data as RecoverAccountOutcome;
   }
 
   async checkRateLimit(rateKey: string, windowSeconds: number, maxRequests: number): Promise<boolean> {

@@ -23,6 +23,42 @@ export function createApp(deps: AppDependencies): Hono {
 
   app.get('/health', (c) => c.json({ ok: true, service: 'again' }));
 
+  app.get('/privacy', (c) =>
+    renderLegalPage(
+      'Privacy Policy - again.',
+      `<p><strong>again.</strong> preserves the voice notes you send or forward to it.</p>
+<ul>
+<li>We store only your audio recordings, your user-assigned labels, and minimal account identifiers needed to reply in DM.</li>
+<li>We never run AI transcription, speaker identification, voice cloning, ads, or behavioral tracking.</li>
+<li>Audio is stored in private Backblaze B2 object storage; metadata is stored in Supabase PostgreSQL.</li>
+<li>You can download everything anytime with <code>export</code> or permanently erase everything with <code>delete all</code>.</li>
+</ul>`
+    )
+  );
+
+  app.get('/terms', (c) =>
+    renderLegalPage(
+      'Terms of Service - again.',
+      `<p><strong>again.</strong> is a personal voice-note preservation service provided on a best-effort basis.</p>
+<ul>
+<li>Free-tier fair-use limits: up to 250 MB total storage, 500 recordings, and 16 MB per clip.</li>
+<li>When a limit is reached, new uploads pause without deleting any existing recordings.</li>
+<li>Use <code>export</code> anytime to keep an independent backup of your recordings.</li>
+</ul>`
+    )
+  );
+
+  app.get('/data-deletion', (c) =>
+    renderLegalPage(
+      'Data Deletion - again.',
+      `<p>You can permanently delete individual recordings or your entire vault directly in Instagram DM:</p>
+<ul>
+<li>Send <code>delete AG-0001</code> then <code>confirm delete AG-0001</code> to remove one clip.</li>
+<li>Send <code>delete all</code> then <code>confirm delete all</code> to permanently delete all recordings, metadata, and Backblaze B2 object versions.</li>
+</ul>`
+    )
+  );
+
   app.get('/api/instagram/webhook', (c) => {
     const mode = c.req.query('hub.mode');
     const token = c.req.query('hub.verify_token');
@@ -344,6 +380,32 @@ export function createApp(deps: AppDependencies): Hono {
   });
 
   return app;
+}
+
+function renderLegalPage(title: string, bodyHtml: string): Response {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title>
+<style>
+body{margin:0;background:#F9F8F6;color:#1F1E1C;font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:640px;margin:48px auto;padding:0 20px}
+h1{font-size:1.5rem;font-weight:600;margin-bottom:1rem}
+code{background:#EFECE6;padding:2px 6px;border-radius:4px;font-size:.9em}
+</style>
+</head>
+<body><main><h1>${title}</h1>${bodyHtml}</main></body>
+</html>`;
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    },
+  });
 }
 
 async function readWithTimeout(

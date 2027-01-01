@@ -2,7 +2,13 @@ import type { B2Storage } from '../b2.ts';
 import type { InstagramClient } from '../channels/instagram/client.ts';
 import type { Repository } from '../db/repository.ts';
 import type { RecordingRow, UserRow } from '../types.ts';
-import { signExportToken, signReplayToken } from '../utils/crypto.ts';
+import {
+  generateRecoveryCode,
+  parseRecoveryCode,
+  signExportToken,
+  signReplayToken,
+  verifyRecoverySecret,
+} from '../utils/crypto.ts';
 
 const CODE_RE = /^AG-\d{4,}$/i;
 
@@ -146,6 +152,8 @@ export class CommandService {
           'favorite AG-0001 - toggle favorite',
           'search <term> - search saved clips',
           'export - export your vault',
+          'recovery - generate a one-time account recovery code',
+          'recover <code> - transfer a vault to this account',
           'delete AG-0001 - permanently delete a clip',
           'delete all - permanently delete all clips',
         ].join('\n')
@@ -310,6 +318,82 @@ export class CommandService {
         user.platform_user_id,
         `Your archive is ready (expires in 15 minutes): ${exportUrl}`
       );
+      return;
+    }
+
+    if (cmd === 'recovery') {
+      const { fullCode, lookupId, storedHash } = generateRecoveryCode();
+      await this.repo.setRecoveryCodeAtomic(user.id, lookupId, storedHash);
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        [
+          `Recovery code: ${fullCode}`,
+          'Save this somewhere private. It is shown once and cannot be viewed again.',
+          'If you ever lose this Instagram account, message "recover <your-code>" from your new account to transfer your vault.',
+        ].join('\n')
+      );
+      return;
+    }
+
+    if (cmd === 'recover') {
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        'Send "recover AG-REC-..." with your one-time recovery code.'
+      );
+      return;
+    }
+
+    if (lower.startsWith('recover ')) {
+      const allowed = await this.repo.checkRateLimit(`recover:${user.id}`, 3600, 5);
+      if (!allowed) {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'Too many recovery attempts. Please wait an hour before trying again.'
+        );
+        return;
+      }
+      const rawCode = text.slice('recover '.length).trim();
+      const parsed = parseRecoveryCode(rawCode);
+      if (!parsed) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Invalid recovery code format.');
+        return;
+      }
+      const oldUser = await this.repo.getUserByRecoveryLookupId(parsed.lookupId);
+      if (!oldUser?.recovery_code_hash || !verifyRecoverySecret(parsed.secret, oldUser.recovery_code_hash)) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Invalid or expired recovery code.');
+        return;
+      }
+      const outcome = await this.repo.recoverAccountAtomic(
+        user.id,
+        user.platform,
+        user.platform_user_id,
+        parsed.lookupId,
+        oldUser.recovery_code_hash
+      );
+      if (outcome === 'recovered') {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'Your vault has been transferred to this account. Type "recent" to view your clips.'
+        );
+      } else if (outcome === 'same_account') {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'This recovery code already belongs to this account.'
+        );
+      } else if (outcome === 'target_not_empty') {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'Please clear recordings on this account ("delete all") before recovering another vault.'
+        );
+      } else {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Invalid or expired recovery code.');
+      }
       return;
     }
 
