@@ -47,11 +47,13 @@ describe('audio validation & SSRF guards', () => {
     const mp4 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]);
     const ogg = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0, 0, 0, 0, 0]);
     const wav = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]);
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
     const html = new Uint8Array([0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e, 0, 0, 0, 0, 0, 0]);
 
     expect(detectAudioMagic(mp4)).toEqual({ kind: 'mp4/m4a', mime: 'audio/mp4', ext: 'm4a' });
     expect(detectAudioMagic(ogg)).toEqual({ kind: 'ogg', mime: 'audio/ogg', ext: 'ogg' });
     expect(detectAudioMagic(wav)).toEqual({ kind: 'wav', mime: 'audio/wav', ext: 'wav' });
+    expect(detectAudioMagic(webp).kind).toBe('unknown');
     expect(detectAudioMagic(html).kind).toBe('unknown');
   });
 

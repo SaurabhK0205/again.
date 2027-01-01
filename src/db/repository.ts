@@ -111,6 +111,17 @@ export class Repository {
     return data[0] as CreateRecordingResult;
   }
 
+  async getRecordingBySourceMid(userId: string, sourceMid: string): Promise<RecordingRow | null> {
+    const { data, error } = await this.db
+      .from('recordings')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('source_mid', sourceMid)
+      .maybeSingle();
+    if (error) throw new Error(`getRecordingBySourceMid failed: ${error.message}`);
+    return (data as RecordingRow | null) ?? null;
+  }
+
   async getRecordingByCode(userId: string, code: string): Promise<RecordingRow | null> {
     const { data, error } = await this.db
       .from('recordings')
@@ -236,6 +247,14 @@ export class Repository {
       p_before_ts: beforeIso,
     });
     if (error) throw new Error(`deleteAllRecordingsAtomic failed: ${error.message}`);
+  }
+
+  async enqueueStorageDeletion(origKey: string, replayKey: string): Promise<void> {
+    const { error } = await this.db.from('storage_deletions').insert({
+      orig_key: origKey,
+      replay_key: replayKey,
+    });
+    if (error) throw new Error(`enqueueStorageDeletion failed: ${error.message}`);
   }
 
   async listPendingStorageDeletions(limit = 20): Promise<StorageDeletionRow[]> {

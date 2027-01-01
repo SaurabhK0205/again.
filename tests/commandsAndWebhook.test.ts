@@ -1,6 +1,10 @@
 import { createHmac } from 'node:crypto';
 import { strFromU8, unzipSync } from 'fflate';
 import { describe, it, expect, vi } from 'vitest';
+
+vi.mock('node:dns/promises', () => ({
+  lookup: vi.fn().mockResolvedValue([{ address: '157.240.22.35', family: 4 }]),
+}));
 import { createApp } from '../src/app.ts';
 import { parseInstagramWebhook } from '../src/channels/instagram/webhook.ts';
 import { CommandService } from '../src/services/commandService.ts';
@@ -549,6 +553,8 @@ describe('IngestionService recovery & quota handling', () => {
 
       const repo = {
         upsertUser: vi.fn().mockResolvedValue(user),
+        getRecordingBySourceMid: vi.fn().mockResolvedValue(null),
+        enqueueStorageDeletion: vi.fn().mockResolvedValue(undefined),
         claimPendingWebhookEvents: vi
           .fn()
           .mockResolvedValueOnce([

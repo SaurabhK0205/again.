@@ -40,8 +40,10 @@ export class IngestionService {
   async drainWebhookInbox(): Promise<void> {
     if (this.draining) return;
     this.draining = true;
+    let claimedCount = 0;
     try {
       const events = await this.repo.claimPendingWebhookEvents(20, 120);
+      claimedCount = events.length;
       for (const ev of events) {
         if (!ev.lease_token) continue;
         try {
@@ -83,6 +85,16 @@ export class IngestionService {
       const msg = err instanceof Error ? err.message : String(err);
       logEvent('error', 'storage_deletion_drain_failed', { error: msg });
     });
+
+    if (claimedCount === 20) {
+      setImmediate(() => {
+        void this.drainWebhookInbox().catch((err) => {
+          logEvent('error', 'inbox_drain_followup_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      });
+    }
   }
 
   private async processCommandEvent(
@@ -104,8 +116,39 @@ export class IngestionService {
     await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
   }
 
+  private async enqueueOrDeleteOrphan(origKey: string, replayKey: string): Promise<void> {
+    try {
+      await this.storage.deleteObject(origKey);
+      if (replayKey !== origKey) {
+        await this.storage.deleteObject(replayKey);
+      }
+    } catch {
+      await this.repo.enqueueStorageDeletion(origKey, replayKey).catch((err) => {
+        logEvent('warn', 'orphan_cleanup_enqueue_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+  }
+
   private async processAudioEvent(eventId: string, leaseToken: string, payload: IncomingAudioPayload): Promise<void> {
     const user = await this.repo.upsertUser(payload.platform, payload.senderId);
+    const sourceMid = `${payload.mid}:${payload.attachmentIndex}`;
+
+    // Retry confirmation without re-downloading Meta's temporary URL if already saved
+    const existingByMid = await this.repo.getRecordingBySourceMid(user.id, sourceMid);
+    if (existingByMid) {
+      if (!existingByMid.deleted_at) {
+        await this.sendTextOrThrow(
+          payload.igAccountId,
+          payload.senderId,
+          `Saved as ${existingByMid.code}. Reply "play ${existingByMid.code}" anytime to hear it again.`
+        );
+      }
+      await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
+      return;
+    }
+
     const bytes = await fetchMetaAudio(payload.mediaUrl, this.metaAccessToken);
     const magic = detectAudioMagic(bytes);
 
@@ -137,7 +180,6 @@ export class IngestionService {
         await this.storage.putObject(replayKey, replayBytes, replayMime);
       }
 
-      const sourceMid = `${payload.mid}:${payload.attachmentIndex}`;
       const result = await this.repo.createRecordingAtomic({
         userId: user.id,
         sourceMid,
@@ -153,8 +195,7 @@ export class IngestionService {
       if (result.outcome === 'created') {
         dbCommitted = true;
       } else {
-        await this.storage.deleteObject(origKey).catch(() => {});
-        if (replayKey !== origKey) await this.storage.deleteObject(replayKey).catch(() => {});
+        await this.enqueueOrDeleteOrphan(origKey, replayKey);
       }
 
       if ((result.outcome === 'created' || result.outcome === 'duplicate_mid') && result.code) {
@@ -186,8 +227,17 @@ export class IngestionService {
       await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
     } catch (err) {
       if (!dbCommitted) {
-        await this.storage.deleteObject(origKey).catch(() => {});
-        if (replayKey !== origKey) await this.storage.deleteObject(replayKey).catch(() => {});
+        // Fail closed: only delete/enqueue if DB is confirmed uncommitted
+        const committedRow = await this.repo.getRecordingBySourceMid(user.id, sourceMid).catch((lookupErr) => {
+          logEvent('warn', 'commit_verification_failed', {
+            eventId,
+            error: lookupErr instanceof Error ? lookupErr.message : String(lookupErr),
+          });
+          return 'unknown' as const;
+        });
+        if (committedRow === null) {
+          await this.enqueueOrDeleteOrphan(origKey, replayKey);
+        }
       }
       throw err;
     }

@@ -35,6 +35,7 @@ export class B2Storage {
         'Content-Length': String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength),
       },
       body: typeof body === 'string' ? body : Buffer.from(body),
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -43,7 +44,10 @@ export class B2Storage {
   }
 
   async headObject(key: string): Promise<{ exists: boolean; contentLength: number; contentType: string | null }> {
-    const res = await this.client.fetch(this.objectUrl(key), { method: 'HEAD' });
+    const res = await this.client.fetch(this.objectUrl(key), {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(15_000),
+    });
     if (res.status === 404) {
       return { exists: false, contentLength: 0, contentType: null };
     }
@@ -57,14 +61,16 @@ export class B2Storage {
     };
   }
 
-  async getObject(key: string, rangeHeader?: string): Promise<Response> {
+  async getObject(key: string, rangeHeader?: string, signal?: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = {};
     if (rangeHeader) {
       headers.Range = rangeHeader;
     }
+    const timeoutSignal = AbortSignal.timeout(30_000);
     return this.client.fetch(this.objectUrl(key), {
       method: 'GET',
       headers,
+      signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
     });
   }
 

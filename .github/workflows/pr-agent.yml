@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: >-
-    pr-agent-${{ github.event_name == 'issue_comment' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/describe')) ? 'cmd' : github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
+    pr-agent-${{ (github.event_name == 'issue_comment' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/describe'))) && 'cmd' || github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/ask') || startsWith(github.event.comment.body, '/describe'))) }}
 
