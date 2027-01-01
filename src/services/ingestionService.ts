@@ -123,7 +123,11 @@ export class IngestionService {
         await this.storage.deleteObject(replayKey);
       }
     } catch {
-      await this.repo.enqueueStorageDeletion(origKey, replayKey).catch(() => {});
+      await this.repo.enqueueStorageDeletion(origKey, replayKey).catch((err) => {
+        logEvent('warn', 'orphan_cleanup_enqueue_failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }
   }
 
@@ -223,8 +227,14 @@ export class IngestionService {
       await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
     } catch (err) {
       if (!dbCommitted) {
-        // Verify the DB didn't commit before response timeout/loss before deleting B2 objects
-        const committedRow = await this.repo.getRecordingBySourceMid(user.id, sourceMid).catch(() => 'unknown' as const);
+        // Fail closed: only delete/enqueue if DB is confirmed uncommitted
+        const committedRow = await this.repo.getRecordingBySourceMid(user.id, sourceMid).catch((lookupErr) => {
+          logEvent('warn', 'commit_verification_failed', {
+            eventId,
+            error: lookupErr instanceof Error ? lookupErr.message : String(lookupErr),
+          });
+          return 'unknown' as const;
+        });
         if (committedRow === null) {
           await this.enqueueOrDeleteOrphan(origKey, replayKey);
         }
