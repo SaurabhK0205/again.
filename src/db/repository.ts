@@ -12,9 +12,8 @@ import type {
 } from '../types.ts';
 
 export function buildIlikeContainsPattern(term: string): string {
-  const escaped = term.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
-  const postgrestQuoted = escaped.replace(/"/g, '\\"');
-  return `"%${postgrestQuoted}%"`;
+  const escaped = term.trim().replace(/[\\%_"]/g, (ch) => `\\${ch}`);
+  return `"%${escaped}%"`;
 }
 
 export class Repository {
