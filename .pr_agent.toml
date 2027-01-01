@@ -1,0 +1,11 @@
+[pr_reviewer]
+enable_auto_approval = false
+require_focused_review = true
+extra_instructions = """
+STRICT CODE REVIEW INVARIANTS FOR again.:
+1. PRIVACY & PRODUCT IDENTITY: Never add AI transcription, speaker ID, ads, or behavioral tracking.
+2. SECURITY (FAIL CLOSED): Verify X-Hub-Signature-256 against raw bytes. Never log audio, temporary Meta URLs, /media/r/:token values, or secrets.
+3. REPLAY REVOCATION: /media/r/:token must verify user_id ownership and deleted_at IS NULL on every request, with Cache-Control: private, no-store.
+4. MEDIA INTEGRITY: Preserve original audio in Backblaze B2; validate magic bytes rather than trusting Content-Type.
+5. CONCURRENCY: Use Supabase FOR UPDATE SKIP LOCKED + fenced lease_token for durable webhook processing; no process-local Maps for rate limits or idempotency.
+"""
