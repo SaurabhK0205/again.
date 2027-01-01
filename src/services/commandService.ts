@@ -98,11 +98,34 @@ export class CommandService {
     return false;
   }
 
+  private async sendLinesInChunks(
+    igAccountId: string,
+    recipientId: string,
+    lines: string[],
+    maxChars = 900
+  ): Promise<void> {
+    let buffer = '';
+    for (const line of lines) {
+      const candidate = buffer ? `${buffer}\n${line}` : line;
+      if (candidate.length > maxChars && buffer) {
+        await this.sendTextOrThrow(igAccountId, recipientId, buffer);
+        buffer = line.slice(0, maxChars);
+      } else {
+        buffer = candidate.length > maxChars ? candidate.slice(0, maxChars) : candidate;
+      }
+    }
+    if (buffer) {
+      await this.sendTextOrThrow(igAccountId, recipientId, buffer);
+    }
+  }
+
   async handleCommand(
     user: UserRow,
     igAccountId: string,
     rawText: string,
-    eventCreatedAt?: string
+    eventCreatedAt?: string,
+    eventId?: string,
+    cachedFavoriteOutcome?: boolean
   ): Promise<void> {
     const text = rawText.trim();
     const lower = text.toLowerCase();
@@ -178,15 +201,24 @@ export class CommandService {
         await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "favorite AG-0001" with a valid recording ID.');
         return;
       }
-      const res = await this.repo.toggleFavorite(user.id, code);
-      if (!res.found) {
-        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
-        return;
+      let isFavorite: boolean;
+      if (typeof cachedFavoriteOutcome === 'boolean') {
+        isFavorite = cachedFavoriteOutcome;
+      } else {
+        const res = await this.repo.toggleFavorite(user.id, code);
+        if (!res.found) {
+          await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+          return;
+        }
+        isFavorite = res.is_favorite;
+        if (eventId) {
+          await this.repo.saveWebhookCommandMeta(eventId, { favoriteOutcome: isFavorite });
+        }
       }
       await this.sendTextOrThrow(
         igAccountId,
         user.platform_user_id,
-        res.is_favorite ? `${code} added to favorites.` : `${code} removed from favorites.`
+        isFavorite ? `${code} added to favorites.` : `${code} removed from favorites.`
       );
       return;
     }
@@ -202,10 +234,10 @@ export class CommandService {
         await this.sendTextOrThrow(igAccountId, user.platform_user_id, `No recordings found matching "${term}".`);
         return;
       }
-      await this.sendTextOrThrow(
+      await this.sendLinesInChunks(
         igAccountId,
         user.platform_user_id,
-        matches.map((c) => this.formatClipLine(c)).join('\n')
+        matches.map((c) => this.formatClipLine(c))
       );
       return;
     }
@@ -274,14 +306,17 @@ export class CommandService {
       }
       if (mode === 'all') {
         const toSend = matches.slice(0, 5);
+        let sentCount = 0;
         for (const rec of toSend) {
-          await this.sendRecordingAudio(user, igAccountId, rec);
+          if (await this.sendRecordingAudio(user, igAccountId, rec)) {
+            sentCount += 1;
+          }
         }
         if (matches.length > 5) {
           await this.sendTextOrThrow(
             igAccountId,
             user.platform_user_id,
-            `Sent 5 of ${matches.length} clips for "${label}". Use "search ${label}" to list all.`
+            `Sent ${sentCount} of ${matches.length} clips for "${label}". Use "search ${label}" to list all.`
           );
         }
         return;

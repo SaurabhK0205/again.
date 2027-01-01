@@ -12,8 +12,9 @@ import type {
 } from '../types.ts';
 
 export function buildIlikeContainsPattern(term: string): string {
-  const escaped = term.trim().replace(/[\\%_"]/g, (ch) => `\\${ch}`);
-  return `"%${escaped}%"`;
+  const likeEscaped = term.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const quoteEscaped = likeEscaped.replace(/[\\"]/g, (ch) => `\\${ch}`);
+  return `"%${quoteEscaped}%"`;
 }
 
 export class Repository {
@@ -272,6 +273,24 @@ export class Repository {
       recording_code: code ?? null,
     });
     if (error) throw new Error(`recordAuditEvent failed: ${error.message}`);
+  }
+
+  async saveWebhookCommandMeta(eventId: string, patch: Record<string, unknown>): Promise<void> {
+    const { data, error: readErr } = await this.db
+      .from('webhook_events')
+      .select('payload_meta')
+      .eq('id', eventId)
+      .maybeSingle();
+    if (readErr) throw new Error(`saveWebhookCommandMeta read failed: ${readErr.message}`);
+    const existing = ((data as { payload_meta?: Record<string, unknown> } | null)?.payload_meta ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const { error } = await this.db
+      .from('webhook_events')
+      .update({ payload_meta: { ...existing, ...patch }, updated_at: new Date().toISOString() })
+      .eq('id', eventId);
+    if (error) throw new Error(`saveWebhookCommandMeta failed: ${error.message}`);
   }
 
   async checkRateLimit(rateKey: string, windowSeconds: number, maxRequests: number): Promise<boolean> {

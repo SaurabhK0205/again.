@@ -178,17 +178,27 @@ export function createApp(deps: AppDependencies): Hono {
 
     const recordings = await deps.repo.listAllActiveRecordings(claims.uid);
     const baseUrl = (deps.publicBaseUrl ?? new URL(c.req.url).origin).replace(/\/+$/, '');
-    const signingSecret = deps.signingSecretsByKid.v1 ?? Object.values(deps.signingSecretsByKid)[0] ?? '';
+    const selected =
+      Object.hasOwn(deps.signingSecretsByKid, 'v1') && deps.signingSecretsByKid.v1
+        ? (['v1', deps.signingSecretsByKid.v1] as const)
+        : Object.entries(deps.signingSecretsByKid).find(([, v]) => typeof v === 'string' && v.length > 0);
+
+    if (!selected) {
+      return c.text('Signing secret not configured', 503);
+    }
+    const [signingKid, signingSecret] = selected;
 
     const items = recordings.map((rec) => {
-      const replayToken = signReplayToken(rec.id, claims.uid, signingSecret, 120, 'v1');
+      const replayToken = signReplayToken(rec.id, claims.uid, signingSecret, 120, signingKid);
       return {
         code: rec.code,
         label: rec.person_label,
         title: rec.title,
         is_favorite: rec.is_favorite,
         mime_type: rec.mime_type,
-        size_bytes: rec.size_bytes,
+        size_bytes: rec.replay_size_bytes,
+        orig_mime_type: rec.orig_mime_type,
+        orig_size_bytes: rec.size_bytes,
         created_at: rec.created_at,
         download_url: replayToken ? `${baseUrl}/media/r/${replayToken}` : null,
       };

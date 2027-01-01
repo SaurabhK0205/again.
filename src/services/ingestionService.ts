@@ -92,7 +92,14 @@ export class IngestionService {
     payload: IncomingCommandPayload
   ): Promise<void> {
     const user = await this.repo.upsertUser(payload.platform, payload.senderId);
-    await this.commands.handleCommand(user, payload.igAccountId, payload.text, eventCreatedAt);
+    await this.commands.handleCommand(
+      user,
+      payload.igAccountId,
+      payload.text,
+      eventCreatedAt,
+      eventId,
+      payload.favoriteOutcome
+    );
     await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
   }
 
