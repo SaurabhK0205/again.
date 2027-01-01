@@ -160,6 +160,22 @@ export class Repository {
     return (data as RecordingRow | null) ?? null;
   }
 
+  async toggleFavoriteEventAtomic(
+    eventId: string | null,
+    userId: string,
+    code: string
+  ): Promise<{ found: boolean; is_favorite: boolean; display_target: string | null }> {
+    const { data, error } = await this.db.rpc('toggle_favorite_event_atomic', {
+      p_event_id: eventId,
+      p_user_id: userId,
+      p_code: code.trim(),
+    });
+    if (error || !Array.isArray(data) || data.length === 0) {
+      throw new Error(`toggleFavoriteEventAtomic failed: ${error?.message ?? 'empty'}`);
+    }
+    return data[0] as { found: boolean; is_favorite: boolean; display_target: string | null };
+  }
+
   async toggleFavorite(userId: string, code: string): Promise<{ found: boolean; is_favorite: boolean }> {
     const { data, error } = await this.db.rpc('toggle_favorite_atomic', {
       p_user_id: userId,

@@ -1,15 +1,10 @@
+import { Zip, ZipPassThrough, strToU8 } from 'fflate';
 import { Hono } from 'hono';
 import type { B2Storage } from './b2.ts';
 import { parseInstagramWebhook } from './channels/instagram/webhook.ts';
 import type { Repository } from './db/repository.ts';
 import type { IngestionService } from './services/ingestionService.ts';
-import {
-  safeEqual,
-  signReplayToken,
-  verifyExportToken,
-  verifyMetaSignature,
-  verifyReplayToken,
-} from './utils/crypto.ts';
+import { safeEqual, verifyExportToken, verifyMetaSignature, verifyReplayToken } from './utils/crypto.ts';
 import { logEvent } from './utils/logger.ts';
 
 export interface AppDependencies {
@@ -177,43 +172,103 @@ export function createApp(deps: AppDependencies): Hono {
     }
 
     const recordings = await deps.repo.listAllActiveRecordings(claims.uid);
-    const baseUrl = (deps.publicBaseUrl ?? new URL(c.req.url).origin).replace(/\/+$/, '');
-    const selected =
-      Object.hasOwn(deps.signingSecretsByKid, 'v1') && deps.signingSecretsByKid.v1
-        ? (['v1', deps.signingSecretsByKid.v1] as const)
-        : Object.entries(deps.signingSecretsByKid).find(([, v]) => typeof v === 'string' && v.length > 0);
-
-    if (!selected) {
-      return c.text('Signing secret not configured', 503);
-    }
-    const [signingKid, signingSecret] = selected;
-
-    const items = recordings.map((rec) => {
-      const replayToken = signReplayToken(rec.id, claims.uid, signingSecret, 120, signingKid);
-      return {
-        code: rec.code,
-        label: rec.person_label,
-        title: rec.title,
-        is_favorite: rec.is_favorite,
-        mime_type: rec.mime_type,
-        size_bytes: rec.replay_size_bytes,
-        orig_mime_type: rec.orig_mime_type,
-        orig_size_bytes: rec.size_bytes,
-        created_at: rec.created_at,
-        download_url: replayToken ? `${baseUrl}/media/r/${replayToken}` : null,
-      };
-    });
 
     logEvent('info', 'vault_export_served', {
       path: '/export/[REDACTED]',
-      count: items.length,
+      count: recordings.length,
     });
 
-    return new Response(JSON.stringify({ exported_at: new Date().toISOString(), count: items.length, recordings: items }, null, 2), {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const zip = new Zip((err, data, final) => {
+          if (err) {
+            controller.error(err);
+            return;
+          }
+          if (data && data.byteLength > 0) {
+            controller.enqueue(data);
+          }
+          if (final) {
+            controller.close();
+          }
+        });
+
+        try {
+          const metadata: Array<Record<string, unknown>> = [];
+          for (const rec of recordings) {
+            const b2Res = await deps.storage.getObject(rec.orig_key);
+            if (!b2Res.ok) {
+              await b2Res.body?.cancel().catch(() => {});
+              logEvent('error', 'vault_export_upstream_error', { recordingCode: rec.code, status: b2Res.status });
+              controller.error(new Error(`B2 upstream error ${b2Res.status}`));
+              return;
+            }
+
+            const ext = rec.orig_key.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
+            const rawLabel = (rec.person_label ?? rec.title ?? '').trim();
+            const slug = rawLabel
+              .replace(/[^a-zA-Z0-9._-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 40);
+            const fileName = slug ? `${rec.code}-${slug}.${ext}` : `${rec.code}.${ext}`;
+
+            const entry = new ZipPassThrough(fileName);
+            zip.add(entry);
+
+            let actualBytes = 0;
+            if (b2Res.body) {
+              const reader = b2Res.body.getReader();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  actualBytes += value.byteLength;
+                  entry.push(value, false);
+                }
+              }
+              entry.push(new Uint8Array(0), true);
+            } else {
+              const buf = new Uint8Array(await b2Res.arrayBuffer());
+              actualBytes = buf.byteLength;
+              entry.push(buf, true);
+            }
+
+            metadata.push({
+              code: rec.code,
+              label: rec.person_label,
+              title: rec.title,
+              is_favorite: rec.is_favorite,
+              orig_mime_type: rec.orig_mime_type,
+              size_bytes: actualBytes,
+              created_at: rec.created_at,
+              file: fileName,
+            });
+          }
+
+          const metaEntry = new ZipPassThrough('metadata.json');
+          zip.add(metaEntry);
+          metaEntry.push(
+            strToU8(
+              JSON.stringify(
+                { exported_at: new Date().toISOString(), count: metadata.length, recordings: metadata },
+                null,
+                2
+              )
+            ),
+            true
+          );
+          zip.end();
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+    });
+
+    return new Response(stream, {
       status: 200,
       headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Disposition': 'attachment; filename="again-export.json"',
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="again-export.zip"',
         'Cache-Control': 'private, no-store, max-age=0',
         'Referrer-Policy': 'no-referrer',
         'X-Content-Type-Options': 'nosniff',

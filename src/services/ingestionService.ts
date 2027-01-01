@@ -98,7 +98,8 @@ export class IngestionService {
       payload.text,
       eventCreatedAt,
       eventId,
-      payload.favoriteOutcome
+      payload.favoriteOutcome,
+      payload.favoriteCode
     );
     await this.repo.completeWebhookEvent(eventId, leaseToken, 'completed');
   }

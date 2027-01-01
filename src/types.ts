@@ -98,4 +98,5 @@ export interface IncomingCommandPayload {
   mid: string;
   text: string;
   favoriteOutcome?: boolean;
+  favoriteCode?: string;
 }
