@@ -350,12 +350,23 @@ async function readWithTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   timeoutMs: number
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
+  const readPromise = reader.read();
+  // Prevent unhandled rejection if timeout settles first and reader.read() rejects later
+  readPromise.catch(() => {});
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      reader.read(),
+      readPromise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('B2 GET chunk timeout')), timeoutMs);
+        timer = setTimeout(() => {
+          void reader.cancel().catch(() => {});
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+          reject(new Error('B2 GET chunk timeout'));
+        }, timeoutMs);
       }),
     ]);
   } finally {

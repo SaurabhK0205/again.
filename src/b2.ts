@@ -66,7 +66,7 @@ export class B2Storage {
     if (rangeHeader) {
       headers.Range = rangeHeader;
     }
-    // Bound only the wait for response headers so slow-consumer body backpressure is not aborted.
+    // Abort fetch if response headers do not arrive within 30s; cleared once headers resolve.
     const headerTimeout = new AbortController();
     const timer = setTimeout(() => headerTimeout.abort(new Error('B2 GET headers timeout')), 30_000);
     const combinedSignal = signal ? AbortSignal.any([signal, headerTimeout.signal]) : headerTimeout.signal;
