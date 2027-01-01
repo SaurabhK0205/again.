@@ -7,6 +7,7 @@ function sanitizeValue(val: unknown): unknown {
   if (typeof val === 'string') {
     return val
       .replace(/\/media\/r\/[^\s"'?&]+/g, '/media/r/[REDACTED]')
+      .replace(/\/export\/[^\s"'?&]+/g, '/export/[REDACTED]')
       .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
   }
   if (Array.isArray(val)) {

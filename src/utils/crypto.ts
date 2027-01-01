@@ -8,6 +8,13 @@ export interface ReplayClaims {
   jti: string;
 }
 
+export interface ExportClaims {
+  aud: 'ig_export';
+  uid: string;
+  exp: number;
+  jti: string;
+}
+
 export function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
@@ -31,31 +38,22 @@ export function verifyMetaSignature(
   return safeEqual(actual, expected);
 }
 
-export function signReplayToken(
-  recordingId: string,
-  userId: string,
+function signScopedToken(
+  payload: ReplayClaims | ExportClaims,
   signingSecret: string,
-  ttlSeconds = 120,
   kid = 'v1'
 ): string | null {
   if (!signingSecret) return null;
-  const payload: ReplayClaims = {
-    aud: 'ig_replay',
-    rid: recordingId,
-    uid: userId,
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
-    jti: randomBytes(16).toString('hex'),
-  };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signingInput = `v1.${kid}.${payloadB64}`;
   const sig = createHmac('sha256', signingSecret).update(signingInput).digest('base64url');
   return `${signingInput}.${sig}`;
 }
 
-export function verifyReplayToken(
+function verifyScopedToken(
   token: string,
   secretsByKid: Record<string, string>
-): ReplayClaims | null {
+): Record<string, unknown> | null {
   const parts = token.split('.');
   if (parts.length !== 4 || parts[0] !== 'v1') return null;
   const kid = parts[1];
@@ -68,10 +66,8 @@ export function verifyReplayToken(
   if (!parts[3] || !safeEqual(parts[3], expectedSig)) return null;
 
   try {
-    const parsed = JSON.parse(Buffer.from(parts[2]!, 'base64url').toString('utf8')) as Partial<ReplayClaims>;
+    const parsed = JSON.parse(Buffer.from(parts[2]!, 'base64url').toString('utf8')) as Record<string, unknown>;
     if (
-      parsed.aud !== 'ig_replay' ||
-      typeof parsed.rid !== 'string' ||
       typeof parsed.uid !== 'string' ||
       typeof parsed.exp !== 'number' ||
       typeof parsed.jti !== 'string' ||
@@ -79,8 +75,68 @@ export function verifyReplayToken(
     ) {
       return null;
     }
-    return parsed as ReplayClaims;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+export function signReplayToken(
+  recordingId: string,
+  userId: string,
+  signingSecret: string,
+  ttlSeconds = 120,
+  kid = 'v1'
+): string | null {
+  return signScopedToken(
+    {
+      aud: 'ig_replay',
+      rid: recordingId,
+      uid: userId,
+      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+      jti: randomBytes(16).toString('hex'),
+    },
+    signingSecret,
+    kid
+  );
+}
+
+export function verifyReplayToken(
+  token: string,
+  secretsByKid: Record<string, string>
+): ReplayClaims | null {
+  const parsed = verifyScopedToken(token, secretsByKid);
+  if (!parsed || parsed.aud !== 'ig_replay' || typeof parsed.rid !== 'string') {
+    return null;
+  }
+  return parsed as unknown as ReplayClaims;
+}
+
+export function signExportToken(
+  userId: string,
+  signingSecret: string,
+  ttlSeconds = 900,
+  kid = 'v1'
+): string | null {
+  return signScopedToken(
+    {
+      aud: 'ig_export',
+      uid: userId,
+      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+      jti: randomBytes(16).toString('hex'),
+    },
+    signingSecret,
+    kid
+  );
+}
+
+export function verifyExportToken(
+  token: string,
+  secretsByKid: Record<string, string>
+): ExportClaims | null {
+  const parsed = verifyScopedToken(token, secretsByKid);
+  if (!parsed || parsed.aud !== 'ig_export') {
+    return null;
+  }
+  return parsed as unknown as ExportClaims;
 }

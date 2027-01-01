@@ -3,7 +3,13 @@ import type { B2Storage } from './b2.ts';
 import { parseInstagramWebhook } from './channels/instagram/webhook.ts';
 import type { Repository } from './db/repository.ts';
 import type { IngestionService } from './services/ingestionService.ts';
-import { safeEqual, verifyMetaSignature, verifyReplayToken } from './utils/crypto.ts';
+import {
+  safeEqual,
+  signReplayToken,
+  verifyExportToken,
+  verifyMetaSignature,
+  verifyReplayToken,
+} from './utils/crypto.ts';
 import { logEvent } from './utils/logger.ts';
 
 export interface AppDependencies {
@@ -14,6 +20,7 @@ export interface AppDependencies {
   metaVerifyToken: string;
   defaultIgAccountId: string;
   signingSecretsByKid: Record<string, string>;
+  publicBaseUrl?: string;
 }
 
 export function createApp(deps: AppDependencies): Hono {
@@ -157,6 +164,61 @@ export function createApp(deps: AppDependencies): Hono {
     });
 
     return new Response(b2Res.body, { status: b2Res.status, headers });
+  });
+
+  app.get('/export/:token', async (c) => {
+    if (Object.keys(deps.signingSecretsByKid).length === 0) {
+      return c.text('Signing secret not configured', 503);
+    }
+
+    const claims = verifyExportToken(c.req.param('token'), deps.signingSecretsByKid);
+    if (!claims) {
+      return c.text('Unauthorized', 401);
+    }
+
+    const recordings = await deps.repo.listAllActiveRecordings(claims.uid);
+    const baseUrl = (deps.publicBaseUrl ?? new URL(c.req.url).origin).replace(/\/+$/, '');
+    const selected =
+      Object.hasOwn(deps.signingSecretsByKid, 'v1') && deps.signingSecretsByKid.v1
+        ? (['v1', deps.signingSecretsByKid.v1] as const)
+        : Object.entries(deps.signingSecretsByKid).find(([, v]) => typeof v === 'string' && v.length > 0);
+
+    if (!selected) {
+      return c.text('Signing secret not configured', 503);
+    }
+    const [signingKid, signingSecret] = selected;
+
+    const items = recordings.map((rec) => {
+      const replayToken = signReplayToken(rec.id, claims.uid, signingSecret, 120, signingKid);
+      return {
+        code: rec.code,
+        label: rec.person_label,
+        title: rec.title,
+        is_favorite: rec.is_favorite,
+        mime_type: rec.mime_type,
+        size_bytes: rec.replay_size_bytes,
+        orig_mime_type: rec.orig_mime_type,
+        orig_size_bytes: rec.size_bytes,
+        created_at: rec.created_at,
+        download_url: replayToken ? `${baseUrl}/media/r/${replayToken}` : null,
+      };
+    });
+
+    logEvent('info', 'vault_export_served', {
+      path: '/export/[REDACTED]',
+      count: items.length,
+    });
+
+    return new Response(JSON.stringify({ exported_at: new Date().toISOString(), count: items.length, recordings: items }, null, 2), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="again-export.json"',
+        'Cache-Control': 'private, no-store, max-age=0',
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 
   return app;

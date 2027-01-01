@@ -1,8 +1,8 @@
 import type { B2Storage } from '../b2.ts';
 import type { InstagramClient } from '../channels/instagram/client.ts';
 import type { Repository } from '../db/repository.ts';
-import type { UserRow } from '../types.ts';
-import { signReplayToken } from '../utils/crypto.ts';
+import type { RecordingRow, UserRow } from '../types.ts';
+import { signExportToken, signReplayToken } from '../utils/crypto.ts';
 
 const CODE_RE = /^AG-\d{4,}$/i;
 
@@ -72,11 +72,60 @@ export class CommandService {
     }
   }
 
+  private formatClipLine(c: RecordingRow): string {
+    const label = c.person_label ?? c.title ?? 'Voice note';
+    const date = c.created_at.slice(0, 10);
+    const fav = c.is_favorite ? ' [fav]' : '';
+    return `${c.code}: ${label} (${date})${fav}`;
+  }
+
+  private async sendRecordingAudio(user: UserRow, igAccountId: string, rec: RecordingRow): Promise<boolean> {
+    const token = signReplayToken(rec.id, user.id, this.signingSecret, 120, 'v1');
+    if (!token) {
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Replay is temporarily unavailable.');
+      return false;
+    }
+    const replayUrl = `${this.publicBaseUrl.replace(/\/+$/, '')}/media/r/${token}`;
+    const res = await this.ig.sendAudioReply(igAccountId, user.platform_user_id, replayUrl);
+    if (res.ok) {
+      await this.repo.recordAuditEvent(user.id, 'replay', rec.code);
+      return true;
+    }
+    if (res.status === 429 || res.status >= 500) {
+      throw new Error(`ig_send_audio_failed_${res.status}`);
+    }
+    await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Could not send ${rec.code} right now.`);
+    return false;
+  }
+
+  private async sendLinesInChunks(
+    igAccountId: string,
+    recipientId: string,
+    lines: string[],
+    maxChars = 900
+  ): Promise<void> {
+    let buffer = '';
+    for (const line of lines) {
+      const candidate = buffer ? `${buffer}\n${line}` : line;
+      if (candidate.length > maxChars && buffer) {
+        await this.sendTextOrThrow(igAccountId, recipientId, buffer);
+        buffer = line.slice(0, maxChars);
+      } else {
+        buffer = candidate.length > maxChars ? candidate.slice(0, maxChars) : candidate;
+      }
+    }
+    if (buffer) {
+      await this.sendTextOrThrow(igAccountId, recipientId, buffer);
+    }
+  }
+
   async handleCommand(
     user: UserRow,
     igAccountId: string,
     rawText: string,
-    eventCreatedAt?: string
+    eventCreatedAt?: string,
+    eventId?: string,
+    cachedFavoriteOutcome?: boolean
   ): Promise<void> {
     const text = rawText.trim();
     const lower = text.toLowerCase();
@@ -90,6 +139,11 @@ export class CommandService {
           'Commands:',
           'recent - your last 5 saved clips',
           'play AG-0001 - replay a saved clip',
+          'play <name> [latest|all] - replay by label',
+          'rename AG-0001 <name> - label a clip',
+          'favorite AG-0001 - toggle favorite',
+          'search <term> - search saved clips',
+          'export - export your vault',
           'delete AG-0001 - permanently delete a clip',
           'delete all - permanently delete all clips',
         ].join('\n')
@@ -107,38 +161,177 @@ export class CommandService {
         );
         return;
       }
-      const lines = clips.map((c) => {
-        const label = c.person_label ?? c.title ?? 'Voice note';
-        const date = c.created_at.slice(0, 10);
-        return `${c.code}: ${label} (${date})`;
-      });
-      await this.sendTextOrThrow(igAccountId, user.platform_user_id, lines.join('\n'));
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        clips.map((c) => this.formatClipLine(c)).join('\n')
+      );
+      return;
+    }
+
+    if (lower.startsWith('rename ')) {
+      const rest = text.slice('rename '.length).trim();
+      const spaceIdx = rest.search(/\s+/);
+      if (spaceIdx <= 0) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "rename AG-0001 Mom" to label a clip.');
+        return;
+      }
+      const code = rest.slice(0, spaceIdx).trim().toUpperCase();
+      const label = rest.slice(spaceIdx).trim();
+      if (!CODE_RE.test(code) || label.length === 0 || label.length > 80) {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'Send "rename AG-0001 Mom" with a valid ID and a label up to 80 characters.'
+        );
+        return;
+      }
+      const updated = await this.repo.renameRecording(user.id, code, label);
+      if (!updated) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+        return;
+      }
+      await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Updated ${updated.code} to "${label}".`);
+      return;
+    }
+
+    if (lower.startsWith('favorite ')) {
+      const code = text.slice('favorite '.length).trim().toUpperCase();
+      if (!CODE_RE.test(code)) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "favorite AG-0001" with a valid recording ID.');
+        return;
+      }
+      let isFavorite: boolean;
+      if (typeof cachedFavoriteOutcome === 'boolean') {
+        isFavorite = cachedFavoriteOutcome;
+      } else {
+        const res = await this.repo.toggleFavorite(user.id, code);
+        if (!res.found) {
+          await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+          return;
+        }
+        isFavorite = res.is_favorite;
+        if (eventId) {
+          await this.repo.saveWebhookCommandMeta(eventId, { favoriteOutcome: isFavorite });
+        }
+      }
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        isFavorite ? `${code} added to favorites.` : `${code} removed from favorites.`
+      );
+      return;
+    }
+
+    if (lower.startsWith('search ')) {
+      const term = text.slice('search '.length).trim();
+      if (term.length === 0 || term.length > 80) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "search mom" with a search term.');
+        return;
+      }
+      const matches = await this.repo.searchRecordings(user.id, term, 10);
+      if (matches.length === 0) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `No recordings found matching "${term}".`);
+        return;
+      }
+      await this.sendLinesInChunks(
+        igAccountId,
+        user.platform_user_id,
+        matches.map((c) => this.formatClipLine(c))
+      );
+      return;
+    }
+
+    if (lower === 'export') {
+      const active = await this.repo.listAllActiveRecordings(user.id);
+      if (active.length === 0) {
+        await this.sendTextOrThrow(
+          igAccountId,
+          user.platform_user_id,
+          'No saved voice notes yet. Forward or send a voice note here to save your first one.'
+        );
+        return;
+      }
+      const token = signExportToken(user.id, this.signingSecret, 900, 'v1');
+      if (!token) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Export is temporarily unavailable.');
+        return;
+      }
+      await this.repo.recordAuditEvent(user.id, 'export');
+      const exportUrl = `${this.publicBaseUrl.replace(/\/+$/, '')}/export/${token}`;
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        `Your archive is ready (expires in 15 minutes): ${exportUrl}`
+      );
       return;
     }
 
     if (lower.startsWith('play ')) {
-      const code = text.slice(5).trim().toUpperCase();
-      if (!CODE_RE.test(code)) {
-        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "play AG-0001" with a valid recording ID.');
+      const rawTarget = text.slice(5).trim();
+      if (!rawTarget) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Send "play AG-0001" or "play mom".');
         return;
       }
-      const rec = await this.repo.getRecordingByCode(user.id, code);
-      if (!rec) {
-        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+      if (CODE_RE.test(rawTarget)) {
+        const code = rawTarget.toUpperCase();
+        const rec = await this.repo.getRecordingByCode(user.id, code);
+        if (!rec) {
+          await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Recording ${code} was not found.`);
+          return;
+        }
+        await this.sendRecordingAudio(user, igAccountId, rec);
         return;
       }
-      const token = signReplayToken(rec.id, user.id, this.signingSecret, 120, 'v1');
-      if (!token) {
-        await this.sendTextOrThrow(igAccountId, user.platform_user_id, 'Replay is temporarily unavailable.');
+
+      const lowerTarget = rawTarget.toLowerCase();
+      let mode: 'default' | 'latest' | 'all' = 'default';
+      let label = rawTarget;
+      if (lowerTarget.endsWith(' latest') && rawTarget.length > 7) {
+        mode = 'latest';
+        label = rawTarget.slice(0, -7).trim();
+      } else if (lowerTarget.endsWith(' all') && rawTarget.length > 4) {
+        mode = 'all';
+        label = rawTarget.slice(0, -4).trim();
+      }
+
+      const matches = await this.repo.findRecordingsByLabel(user.id, label, 10);
+      if (matches.length === 0) {
+        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `No recordings found for "${label}".`);
         return;
       }
-      const replayUrl = `${this.publicBaseUrl.replace(/\/+$/, '')}/media/r/${token}`;
-      const res = await this.ig.sendAudioReply(igAccountId, user.platform_user_id, replayUrl);
-      if (res.ok) {
-        await this.repo.recordAuditEvent(user.id, 'replay', rec.code);
-      } else {
-        await this.sendTextOrThrow(igAccountId, user.platform_user_id, `Could not send ${rec.code} right now.`);
+      if (mode === 'latest' || matches.length === 1) {
+        await this.sendRecordingAudio(user, igAccountId, matches[0]!);
+        return;
       }
+      if (mode === 'all') {
+        const toSend = matches.slice(0, 5);
+        let sentCount = 0;
+        for (const rec of toSend) {
+          if (await this.sendRecordingAudio(user, igAccountId, rec)) {
+            sentCount += 1;
+          }
+        }
+        if (matches.length > 5) {
+          await this.sendTextOrThrow(
+            igAccountId,
+            user.platform_user_id,
+            `Sent ${sentCount} of ${matches.length} clips for "${label}". Use "search ${label}" to list all.`
+          );
+        }
+        return;
+      }
+
+      const listLines = matches.slice(0, 5).map((c) => this.formatClipLine(c));
+      await this.sendTextOrThrow(
+        igAccountId,
+        user.platform_user_id,
+        [
+          `Found ${matches.length} clips for "${label}":`,
+          ...listLines,
+          `Reply with an ID (e.g. "play ${matches[0]!.code}") or "play ${label} latest".`,
+        ].join('\n')
+      );
       return;
     }
 

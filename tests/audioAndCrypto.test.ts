@@ -1,7 +1,14 @@
 import { createHmac } from 'node:crypto';
 import { describe, it, expect } from 'vitest';
+import { buildIlikeContainsPattern } from '../src/db/repository.ts';
 import { detectAudioMagic, isAllowedMetaMediaHost, isPrivateOrLoopbackIp } from '../src/utils/audio.ts';
-import { signReplayToken, verifyMetaSignature, verifyReplayToken } from '../src/utils/crypto.ts';
+import {
+  signExportToken,
+  signReplayToken,
+  verifyExportToken,
+  verifyMetaSignature,
+  verifyReplayToken,
+} from '../src/utils/crypto.ts';
 
 describe('crypto & webhook signature helpers', () => {
   it('verifies valid X-Hub-Signature-256 and rejects invalid signatures', () => {
@@ -63,5 +70,19 @@ describe('audio validation & SSRF guards', () => {
     expect(isPrivateOrLoopbackIp('::ffff:127.0.0.1')).toBe(true);
     expect(isPrivateOrLoopbackIp('2606:4700:4700::1111')).toBe(false);
     expect(isPrivateOrLoopbackIp('157.240.22.35')).toBe(false);
+  });
+
+  it('isolates export and replay token audiences and escapes ILIKE wildcards', () => {
+    const exportTok = signExportToken('user-1', 'secret-v1', 900, 'v1')!;
+    const replayTok = signReplayToken('rec-1', 'user-1', 'secret-v1', 120, 'v1')!;
+
+    expect(verifyExportToken(exportTok, { v1: 'secret-v1' })?.uid).toBe('user-1');
+    expect(verifyReplayToken(exportTok, { v1: 'secret-v1' })).toBeNull();
+    expect(verifyExportToken(replayTok, { v1: 'secret-v1' })).toBeNull();
+
+    const expiredExport = signExportToken('user-1', 'secret-v1', -10, 'v1')!;
+    expect(verifyExportToken(expiredExport, { v1: 'secret-v1' })).toBeNull();
+
+    expect(buildIlikeContainsPattern('100%_a\\b')).toBe('%100\\%\\_a\\\\b%');
   });
 });

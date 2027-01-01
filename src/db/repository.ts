@@ -11,6 +11,11 @@ import type {
   WebhookStatus,
 } from '../types.ts';
 
+export function buildIlikeContainsPattern(term: string): string {
+  const escaped = term.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  return `%${escaped}%`;
+}
+
 export class Repository {
   private db: SupabaseClient;
 
@@ -142,6 +147,62 @@ export class Repository {
     return (data ?? []) as RecordingRow[];
   }
 
+  async renameRecording(userId: string, code: string, label: string): Promise<RecordingRow | null> {
+    const { data, error } = await this.db
+      .from('recordings')
+      .update({ person_label: label.trim(), updated_at: new Date().toISOString() })
+      .eq('user_id', userId)
+      .ilike('code', code.trim())
+      .is('deleted_at', null)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(`renameRecording failed: ${error.message}`);
+    return (data as RecordingRow | null) ?? null;
+  }
+
+  async toggleFavorite(userId: string, code: string): Promise<{ found: boolean; is_favorite: boolean }> {
+    const { data, error } = await this.db.rpc('toggle_favorite_atomic', {
+      p_user_id: userId,
+      p_code: code.trim(),
+    });
+    if (error || !Array.isArray(data) || data.length === 0) {
+      throw new Error(`toggleFavorite failed: ${error?.message ?? 'empty'}`);
+    }
+    return data[0] as { found: boolean; is_favorite: boolean };
+  }
+
+  async findRecordingsByLabel(userId: string, label: string, limit = 10): Promise<RecordingRow[]> {
+    const { data, error } = await this.db.rpc('find_recordings_by_label', {
+      p_user_id: userId,
+      p_label: label.trim(),
+      p_limit: limit,
+    });
+    if (error) throw new Error(`findRecordingsByLabel failed: ${error.message}`);
+    return (data ?? []) as RecordingRow[];
+  }
+
+  async searchRecordings(userId: string, term: string, limit = 10): Promise<RecordingRow[]> {
+    const { data, error } = await this.db.rpc('search_recordings', {
+      p_user_id: userId,
+      p_term: term.trim(),
+      p_limit: limit,
+    });
+    if (error) throw new Error(`searchRecordings failed: ${error.message}`);
+    return (data ?? []) as RecordingRow[];
+  }
+
+  async listAllActiveRecordings(userId: string, limit = 500): Promise<RecordingRow[]> {
+    const { data, error } = await this.db
+      .from('recordings')
+      .select('*')
+      .eq('user_id', userId)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(`listAllActiveRecordings failed: ${error.message}`);
+    return (data ?? []) as RecordingRow[];
+  }
+
   async deleteRecordingAtomic(userId: string, code: string): Promise<DeleteRecordingResult> {
     const { data, error } = await this.db.rpc('delete_recording_atomic', {
       p_user_id: userId,
@@ -185,13 +246,35 @@ export class Repository {
     if (error) throw new Error(`markStorageDeletionFailed failed: ${error.message}`);
   }
 
-  async recordAuditEvent(userId: string, action: 'save' | 'replay' | 'delete' | 'delete_all', code?: string): Promise<void> {
+  async recordAuditEvent(
+    userId: string,
+    action: 'save' | 'replay' | 'delete' | 'delete_all' | 'export',
+    code?: string
+  ): Promise<void> {
     const { error } = await this.db.from('audit_events').insert({
       user_id: userId,
       action,
       recording_code: code ?? null,
     });
     if (error) throw new Error(`recordAuditEvent failed: ${error.message}`);
+  }
+
+  async saveWebhookCommandMeta(eventId: string, patch: Record<string, unknown>): Promise<void> {
+    const { data, error: readErr } = await this.db
+      .from('webhook_events')
+      .select('payload_meta')
+      .eq('id', eventId)
+      .maybeSingle();
+    if (readErr) throw new Error(`saveWebhookCommandMeta read failed: ${readErr.message}`);
+    const existing = ((data as { payload_meta?: Record<string, unknown> } | null)?.payload_meta ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const { error } = await this.db
+      .from('webhook_events')
+      .update({ payload_meta: { ...existing, ...patch }, updated_at: new Date().toISOString() })
+      .eq('id', eventId);
+    if (error) throw new Error(`saveWebhookCommandMeta failed: ${error.message}`);
   }
 
   async checkRateLimit(rateKey: string, windowSeconds: number, maxRequests: number): Promise<boolean> {
