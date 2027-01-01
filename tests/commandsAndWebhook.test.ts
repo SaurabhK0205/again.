@@ -257,8 +257,9 @@ describe('CommandService P0 commands', () => {
 
     const repo = {
       renameRecording: vi.fn().mockResolvedValue(rec1),
-      getRecordingByCode: vi.fn().mockResolvedValue(rec1),
-      toggleFavorite: vi.fn().mockResolvedValue({ found: true, is_favorite: true }),
+      toggleFavoriteEventAtomic: vi
+        .fn()
+        .mockResolvedValue({ found: true, is_favorite: true, display_target: 'Mom (AG-0001)' }),
       searchRecordings: vi.fn().mockResolvedValue([rec2, rec1]),
       findRecordingsByLabel: vi
         .fn()
@@ -335,7 +336,7 @@ describe('CommandService P0 commands', () => {
 
     const repo = {
       searchRecordings: vi.fn().mockResolvedValue(tenClips),
-      toggleFavorite: vi.fn(),
+      toggleFavoriteEventAtomic: vi.fn(),
       findRecordingsByLabel: vi.fn().mockResolvedValue(tenClips.slice(0, 6)),
       recordAuditEvent: vi.fn().mockResolvedValue(undefined),
     } as any;
@@ -354,8 +355,9 @@ describe('CommandService P0 commands', () => {
     expect(sendTextReply.mock.calls[0]?.[2].length).toBeLessThanOrEqual(900);
     expect(sendTextReply.mock.calls[1]?.[2]).toContain('AG-0010');
 
-    await svc.handleCommand(user, 'ig-bot-1', 'favorite AG-0001', undefined, 'ev-fav', true, 'AG-0001');
-    expect(repo.toggleFavorite).not.toHaveBeenCalled();
+    // Legacy outcome-only cachedFavoriteOutcome without cachedFavoriteCode must still be honored
+    await svc.handleCommand(user, 'ig-bot-1', 'favorite AG-0001', undefined, 'ev-fav', true);
+    expect(repo.toggleFavoriteEventAtomic).not.toHaveBeenCalled();
     expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0001 added to favorites.');
 
     await svc.handleCommand(user, 'ig-bot-1', 'play A all');
@@ -366,17 +368,15 @@ describe('CommandService P0 commands', () => {
     );
   });
 
-  it('supports case-insensitive commands, UK favourite spelling, and favorite by label', async () => {
-    const rec = makeRecording({ id: 'r1', code: 'AG-0002', person_label: 'test1' });
+  it('supports case-insensitive commands, UK favourite spelling, preserved internal spaces, and favorite by label', async () => {
+    const rec = makeRecording({ id: 'r1', code: 'AG-0002', person_label: 'Mom  Dad' });
     const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
     const repo = {
       findRecordingsByLabel: vi.fn().mockResolvedValue([rec]),
-      getRecordingByCode: vi.fn().mockResolvedValue(rec),
-      toggleFavorite: vi
+      toggleFavoriteEventAtomic: vi
         .fn()
-        .mockResolvedValueOnce({ found: true, is_favorite: true })
-        .mockResolvedValueOnce({ found: true, is_favorite: false }),
-      saveWebhookCommandMeta: vi.fn().mockResolvedValue(undefined),
+        .mockResolvedValueOnce({ found: true, is_favorite: true, display_target: 'Mom  Dad (AG-0002)' })
+        .mockResolvedValueOnce({ found: true, is_favorite: false, display_target: 'Mom  Dad (AG-0002)' }),
     } as any;
 
     const svc = new CommandService(
@@ -388,14 +388,14 @@ describe('CommandService P0 commands', () => {
     );
     const user = makeUser();
 
-    await svc.handleCommand(user, 'ig-bot-1', '  Favorite   test1 ', undefined, 'ev-1');
-    expect(repo.findRecordingsByLabel).toHaveBeenCalledWith(user.id, 'test1', 10);
-    expect(repo.toggleFavorite).toHaveBeenCalledWith(user.id, 'AG-0002');
-    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'test1 (AG-0002) added to favorites.');
+    await svc.handleCommand(user, 'ig-bot-1', '  Favorite Mom  Dad ', undefined, 'ev-1');
+    expect(repo.findRecordingsByLabel).toHaveBeenCalledWith(user.id, 'Mom  Dad', 10);
+    expect(repo.toggleFavoriteEventAtomic).toHaveBeenCalledWith('ev-1', user.id, 'AG-0002');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'Mom  Dad (AG-0002) added to favorites.');
 
     await svc.handleCommand(user, 'ig-bot-1', 'favourite ag-0002', undefined, 'ev-2');
-    expect(repo.toggleFavorite).toHaveBeenLastCalledWith(user.id, 'ag-0002'.toUpperCase());
-    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'test1 (AG-0002) removed from favorites.');
+    expect(repo.toggleFavoriteEventAtomic).toHaveBeenLastCalledWith('ev-2', user.id, 'AG-0002');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'Mom  Dad (AG-0002) removed from favorites.');
   });
 });
 

@@ -1,4 +1,4 @@
-import { strToU8, zipSync } from 'fflate';
+import { Zip, ZipPassThrough, strToU8 } from 'fflate';
 import { Hono } from 'hono';
 import type { B2Storage } from './b2.ts';
 import { parseInstagramWebhook } from './channels/instagram/webhook.ts';
@@ -172,60 +172,99 @@ export function createApp(deps: AppDependencies): Hono {
     }
 
     const recordings = await deps.repo.listAllActiveRecordings(claims.uid);
-    const MAX_EXPORT_BYTES = 100 * 1024 * 1024;
-    const zipEntries: Record<string, Uint8Array> = {};
-    const metadata: Array<Record<string, unknown>> = [];
-    let totalBytes = 0;
-
-    for (const rec of recordings) {
-      if (totalBytes + rec.size_bytes > MAX_EXPORT_BYTES) {
-        return c.text('Export exceeds 100 MB limit', 413);
-      }
-      const b2Res = await deps.storage.getObject(rec.orig_key);
-      if (!b2Res.ok) {
-        await b2Res.body?.cancel().catch(() => {});
-        logEvent('error', 'vault_export_upstream_error', { recordingCode: rec.code, status: b2Res.status });
-        return c.text('Bad Gateway', 502);
-      }
-      const rawBytes = new Uint8Array(await b2Res.arrayBuffer());
-      totalBytes += rawBytes.byteLength;
-      if (totalBytes > MAX_EXPORT_BYTES) {
-        return c.text('Export exceeds 100 MB limit', 413);
-      }
-
-      const ext = rec.orig_key.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
-      const rawLabel = (rec.person_label ?? rec.title ?? '').trim();
-      const slug = rawLabel
-        .replace(/[^a-zA-Z0-9._-]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 40);
-      const fileName = slug ? `${rec.code}-${slug}.${ext}` : `${rec.code}.${ext}`;
-
-      zipEntries[fileName] = rawBytes;
-      metadata.push({
-        code: rec.code,
-        label: rec.person_label,
-        title: rec.title,
-        is_favorite: rec.is_favorite,
-        orig_mime_type: rec.orig_mime_type,
-        size_bytes: rawBytes.byteLength,
-        created_at: rec.created_at,
-        file: fileName,
-      });
-    }
-
-    zipEntries['metadata.json'] = strToU8(
-      JSON.stringify({ exported_at: new Date().toISOString(), count: metadata.length, recordings: metadata }, null, 2)
-    );
-
-    const zipBytes = zipSync(zipEntries, { level: 0 });
 
     logEvent('info', 'vault_export_served', {
       path: '/export/[REDACTED]',
-      count: metadata.length,
+      count: recordings.length,
     });
 
-    return new Response(Buffer.from(zipBytes), {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const zip = new Zip((err, data, final) => {
+          if (err) {
+            controller.error(err);
+            return;
+          }
+          if (data && data.byteLength > 0) {
+            controller.enqueue(data);
+          }
+          if (final) {
+            controller.close();
+          }
+        });
+
+        try {
+          const metadata: Array<Record<string, unknown>> = [];
+          for (const rec of recordings) {
+            const b2Res = await deps.storage.getObject(rec.orig_key);
+            if (!b2Res.ok) {
+              await b2Res.body?.cancel().catch(() => {});
+              logEvent('error', 'vault_export_upstream_error', { recordingCode: rec.code, status: b2Res.status });
+              controller.error(new Error(`B2 upstream error ${b2Res.status}`));
+              return;
+            }
+
+            const ext = rec.orig_key.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
+            const rawLabel = (rec.person_label ?? rec.title ?? '').trim();
+            const slug = rawLabel
+              .replace(/[^a-zA-Z0-9._-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 40);
+            const fileName = slug ? `${rec.code}-${slug}.${ext}` : `${rec.code}.${ext}`;
+
+            const entry = new ZipPassThrough(fileName);
+            zip.add(entry);
+
+            let actualBytes = 0;
+            if (b2Res.body) {
+              const reader = b2Res.body.getReader();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  actualBytes += value.byteLength;
+                  entry.push(value, false);
+                }
+              }
+              entry.push(new Uint8Array(0), true);
+            } else {
+              const buf = new Uint8Array(await b2Res.arrayBuffer());
+              actualBytes = buf.byteLength;
+              entry.push(buf, true);
+            }
+
+            metadata.push({
+              code: rec.code,
+              label: rec.person_label,
+              title: rec.title,
+              is_favorite: rec.is_favorite,
+              orig_mime_type: rec.orig_mime_type,
+              size_bytes: actualBytes,
+              created_at: rec.created_at,
+              file: fileName,
+            });
+          }
+
+          const metaEntry = new ZipPassThrough('metadata.json');
+          zip.add(metaEntry);
+          metaEntry.push(
+            strToU8(
+              JSON.stringify(
+                { exported_at: new Date().toISOString(), count: metadata.length, recordings: metadata },
+                null,
+                2
+              )
+            ),
+            true
+          );
+          zip.end();
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+    });
+
+    return new Response(stream, {
       status: 200,
       headers: {
         'Content-Type': 'application/zip',
