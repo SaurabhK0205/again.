@@ -47,6 +47,7 @@ const app = createApp({
   metaVerifyToken,
   defaultIgAccountId: (process.env.IG_ACCOUNT_ID ?? '').trim(),
   signingSecretsByKid: { v1: signingSecretV1 },
+  publicBaseUrl,
 });
 
 const server = serve({ fetch: app.fetch, port }, (info) => {

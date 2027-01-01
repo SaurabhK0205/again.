@@ -11,6 +11,12 @@ import type {
   WebhookStatus,
 } from '../types.ts';
 
+export function buildIlikeContainsPattern(term: string): string {
+  const escaped = term.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const postgrestQuoted = escaped.replace(/"/g, '\\"');
+  return `"%${postgrestQuoted}%"`;
+}
+
 export class Repository {
   private db: SupabaseClient;
 
@@ -142,6 +148,77 @@ export class Repository {
     return (data ?? []) as RecordingRow[];
   }
 
+  async renameRecording(userId: string, code: string, label: string): Promise<RecordingRow | null> {
+    const { data, error } = await this.db
+      .from('recordings')
+      .update({ person_label: label.trim(), updated_at: new Date().toISOString() })
+      .eq('user_id', userId)
+      .ilike('code', code.trim())
+      .is('deleted_at', null)
+      .select('*')
+      .maybeSingle();
+    if (error) throw new Error(`renameRecording failed: ${error.message}`);
+    return (data as RecordingRow | null) ?? null;
+  }
+
+  async toggleFavorite(userId: string, code: string): Promise<{ found: boolean; is_favorite: boolean }> {
+    const existing = await this.getRecordingByCode(userId, code);
+    if (!existing) {
+      return { found: false, is_favorite: false };
+    }
+    const nextFav = !existing.is_favorite;
+    const { data, error } = await this.db
+      .from('recordings')
+      .update({ is_favorite: nextFav, updated_at: new Date().toISOString() })
+      .eq('id', existing.id)
+      .eq('user_id', userId)
+      .is('deleted_at', null)
+      .select('is_favorite')
+      .maybeSingle();
+    if (error) throw new Error(`toggleFavorite failed: ${error.message}`);
+    if (!data) return { found: false, is_favorite: false };
+    return { found: true, is_favorite: Boolean((data as { is_favorite: boolean }).is_favorite) };
+  }
+
+  async findRecordingsByLabel(userId: string, label: string, limit = 10): Promise<RecordingRow[]> {
+    const pattern = buildIlikeContainsPattern(label);
+    const { data, error } = await this.db
+      .from('recordings')
+      .select('*')
+      .eq('user_id', userId)
+      .is('deleted_at', null)
+      .or(`person_label.ilike.${pattern},title.ilike.${pattern}`)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(`findRecordingsByLabel failed: ${error.message}`);
+    return (data ?? []) as RecordingRow[];
+  }
+
+  async searchRecordings(userId: string, term: string, limit = 10): Promise<RecordingRow[]> {
+    const pattern = buildIlikeContainsPattern(term);
+    const { data, error } = await this.db
+      .from('recordings')
+      .select('*')
+      .eq('user_id', userId)
+      .is('deleted_at', null)
+      .or(`person_label.ilike.${pattern},title.ilike.${pattern},code.ilike.${pattern}`)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(`searchRecordings failed: ${error.message}`);
+    return (data ?? []) as RecordingRow[];
+  }
+
+  async listAllActiveRecordings(userId: string): Promise<RecordingRow[]> {
+    const { data, error } = await this.db
+      .from('recordings')
+      .select('*')
+      .eq('user_id', userId)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: false });
+    if (error) throw new Error(`listAllActiveRecordings failed: ${error.message}`);
+    return (data ?? []) as RecordingRow[];
+  }
+
   async deleteRecordingAtomic(userId: string, code: string): Promise<DeleteRecordingResult> {
     const { data, error } = await this.db.rpc('delete_recording_atomic', {
       p_user_id: userId,
@@ -185,7 +262,11 @@ export class Repository {
     if (error) throw new Error(`markStorageDeletionFailed failed: ${error.message}`);
   }
 
-  async recordAuditEvent(userId: string, action: 'save' | 'replay' | 'delete' | 'delete_all', code?: string): Promise<void> {
+  async recordAuditEvent(
+    userId: string,
+    action: 'save' | 'replay' | 'delete' | 'delete_all' | 'export',
+    code?: string
+  ): Promise<void> {
     const { error } = await this.db.from('audit_events').insert({
       user_id: userId,
       action,

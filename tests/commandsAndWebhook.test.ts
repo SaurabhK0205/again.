@@ -5,7 +5,7 @@ import { parseInstagramWebhook } from '../src/channels/instagram/webhook.ts';
 import { CommandService } from '../src/services/commandService.ts';
 import { IngestionService } from '../src/services/ingestionService.ts';
 import type { RecordingRow, UserRow } from '../src/types.ts';
-import { signReplayToken } from '../src/utils/crypto.ts';
+import { signExportToken, signReplayToken } from '../src/utils/crypto.ts';
 
 function makeUser(): UserRow {
   return {
@@ -247,6 +247,70 @@ describe('CommandService P0 commands', () => {
       'All your saved recordings have been permanently deleted.'
     );
   });
+
+  it('handles P1 rename, favorite, search, label playback, and export commands', async () => {
+    const rec1 = makeRecording({ id: 'r1', code: 'AG-0001', person_label: 'Mom', is_favorite: false });
+    const rec2 = makeRecording({ id: 'r2', code: 'AG-0002', person_label: 'Mom', is_favorite: true });
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const sendAudioReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+
+    const repo = {
+      renameRecording: vi.fn().mockResolvedValue(rec1),
+      toggleFavorite: vi.fn().mockResolvedValue({ found: true, is_favorite: true }),
+      searchRecordings: vi.fn().mockResolvedValue([rec2, rec1]),
+      findRecordingsByLabel: vi
+        .fn()
+        .mockResolvedValueOnce([rec2, rec1]) // play mom -> multiple matches
+        .mockResolvedValueOnce([rec2, rec1]) // play mom latest -> sends rec2
+        .mockResolvedValueOnce([rec2, rec1]), // play mom all -> sends rec2 and rec1
+      listAllActiveRecordings: vi.fn().mockResolvedValue([rec2, rec1]),
+      recordAuditEvent: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    const svc = new CommandService(
+      repo,
+      {} as any,
+      { sendTextReply, sendAudioReply } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+    const user = makeUser();
+
+    await svc.handleCommand(user, 'ig-bot-1', 'rename AG-0001 Mom');
+    expect(repo.renameRecording).toHaveBeenCalledWith(user.id, 'AG-0001', 'Mom');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'Updated AG-0001 to "Mom".');
+
+    await svc.handleCommand(user, 'ig-bot-1', 'favorite AG-0001');
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'AG-0001 added to favorites.');
+
+    await svc.handleCommand(user, 'ig-bot-1', 'search mom');
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-123',
+      expect.stringContaining('AG-0002: Mom (2026-12-30) [fav]')
+    );
+
+    await svc.handleCommand(user, 'ig-bot-1', 'play mom');
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-123',
+      expect.stringContaining('Found 2 clips for "mom":')
+    );
+
+    await svc.handleCommand(user, 'ig-bot-1', 'play mom latest');
+    expect(sendAudioReply).toHaveBeenCalledTimes(1);
+
+    await svc.handleCommand(user, 'ig-bot-1', 'play mom all');
+    expect(sendAudioReply).toHaveBeenCalledTimes(3);
+
+    await svc.handleCommand(user, 'ig-bot-1', 'export');
+    expect(repo.recordAuditEvent).toHaveBeenCalledWith(user.id, 'export');
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-123',
+      expect.stringMatching(/^Your archive is ready \(expires in 15 minutes\): https:\/\/again\.example\.com\/export\/v1\.v1\./)
+    );
+  });
 });
 
 describe('Hono app routes (webhook + /media/r/:token)', () => {
@@ -336,6 +400,36 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     const token = signReplayToken(rec.id, rec.user_id, 'signing-secret-v1', 120, 'v1')!;
     const mediaErr = await app.request(`/media/r/${token}`);
     expect(mediaErr.status).toBe(502);
+  });
+
+  it('serves authenticated JSON export at /export/:token and rejects replay tokens', async () => {
+    const rec = makeRecording({ person_label: 'Mom' });
+    const repo = {
+      listAllActiveRecordings: vi.fn().mockResolvedValue([rec]),
+    } as any;
+    const app = createApp({
+      repo,
+      storage: {} as any,
+      ingestion: { drainWebhookInbox: vi.fn().mockResolvedValue(undefined) } as any,
+      metaAppSecret: 'app-secret',
+      metaVerifyToken: 'verify-tok',
+      defaultIgAccountId: 'ig-bot-1',
+      signingSecretsByKid: { v1: 'signing-secret-v1' },
+      publicBaseUrl: 'https://again.example.com',
+    });
+
+    const replayToken = signReplayToken(rec.id, rec.user_id, 'signing-secret-v1', 120, 'v1')!;
+    const wrongAud = await app.request(`/export/${replayToken}`);
+    expect(wrongAud.status).toBe(401);
+
+    const exportToken = signExportToken(rec.user_id, 'signing-secret-v1', 900, 'v1')!;
+    const res = await app.request(`/export/${exportToken}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('private, no-store, max-age=0');
+    const json = (await res.json()) as { count: number; recordings: Array<{ code: string; download_url: string }> };
+    expect(json.count).toBe(1);
+    expect(json.recordings[0]?.code).toBe('AG-0001');
+    expect(json.recordings[0]?.download_url).toMatch(/^https:\/\/again\.example\.com\/media\/r\/v1\.v1\./);
   });
 });
 
