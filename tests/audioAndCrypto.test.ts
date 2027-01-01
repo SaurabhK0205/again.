@@ -83,6 +83,6 @@ describe('audio validation & SSRF guards', () => {
     const expiredExport = signExportToken('user-1', 'secret-v1', -10, 'v1')!;
     expect(verifyExportToken(expiredExport, { v1: 'secret-v1' })).toBeNull();
 
-    expect(buildIlikeContainsPattern('100%_a\\b"c')).toBe('"%100\\\\%\\\\_a\\\\\\\\b\\"c%"');
+    expect(buildIlikeContainsPattern('100%_a\\b')).toBe('%100\\%\\_a\\\\b%');
   });
 });

@@ -12,9 +12,8 @@ import type {
 } from '../types.ts';
 
 export function buildIlikeContainsPattern(term: string): string {
-  const likeEscaped = term.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
-  const quoteEscaped = likeEscaped.replace(/[\\"]/g, (ch) => `\\${ch}`);
-  return `"%${quoteEscaped}%"`;
+  const escaped = term.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  return `%${escaped}%`;
 }
 
 export class Repository {
@@ -162,59 +161,44 @@ export class Repository {
   }
 
   async toggleFavorite(userId: string, code: string): Promise<{ found: boolean; is_favorite: boolean }> {
-    const existing = await this.getRecordingByCode(userId, code);
-    if (!existing) {
-      return { found: false, is_favorite: false };
+    const { data, error } = await this.db.rpc('toggle_favorite_atomic', {
+      p_user_id: userId,
+      p_code: code.trim(),
+    });
+    if (error || !Array.isArray(data) || data.length === 0) {
+      throw new Error(`toggleFavorite failed: ${error?.message ?? 'empty'}`);
     }
-    const nextFav = !existing.is_favorite;
-    const { data, error } = await this.db
-      .from('recordings')
-      .update({ is_favorite: nextFav, updated_at: new Date().toISOString() })
-      .eq('id', existing.id)
-      .eq('user_id', userId)
-      .is('deleted_at', null)
-      .select('is_favorite')
-      .maybeSingle();
-    if (error) throw new Error(`toggleFavorite failed: ${error.message}`);
-    if (!data) return { found: false, is_favorite: false };
-    return { found: true, is_favorite: Boolean((data as { is_favorite: boolean }).is_favorite) };
+    return data[0] as { found: boolean; is_favorite: boolean };
   }
 
   async findRecordingsByLabel(userId: string, label: string, limit = 10): Promise<RecordingRow[]> {
-    const pattern = buildIlikeContainsPattern(label);
-    const { data, error } = await this.db
-      .from('recordings')
-      .select('*')
-      .eq('user_id', userId)
-      .is('deleted_at', null)
-      .or(`person_label.ilike.${pattern},title.ilike.${pattern}`)
-      .order('created_at', { ascending: false })
-      .limit(limit);
+    const { data, error } = await this.db.rpc('find_recordings_by_label', {
+      p_user_id: userId,
+      p_label: label.trim(),
+      p_limit: limit,
+    });
     if (error) throw new Error(`findRecordingsByLabel failed: ${error.message}`);
     return (data ?? []) as RecordingRow[];
   }
 
   async searchRecordings(userId: string, term: string, limit = 10): Promise<RecordingRow[]> {
-    const pattern = buildIlikeContainsPattern(term);
-    const { data, error } = await this.db
-      .from('recordings')
-      .select('*')
-      .eq('user_id', userId)
-      .is('deleted_at', null)
-      .or(`person_label.ilike.${pattern},title.ilike.${pattern},code.ilike.${pattern}`)
-      .order('created_at', { ascending: false })
-      .limit(limit);
+    const { data, error } = await this.db.rpc('search_recordings', {
+      p_user_id: userId,
+      p_term: term.trim(),
+      p_limit: limit,
+    });
     if (error) throw new Error(`searchRecordings failed: ${error.message}`);
     return (data ?? []) as RecordingRow[];
   }
 
-  async listAllActiveRecordings(userId: string): Promise<RecordingRow[]> {
+  async listAllActiveRecordings(userId: string, limit = 500): Promise<RecordingRow[]> {
     const { data, error } = await this.db
       .from('recordings')
       .select('*')
       .eq('user_id', userId)
       .is('deleted_at', null)
-      .order('created_at', { ascending: false });
+      .order('created_at', { ascending: false })
+      .limit(limit);
     if (error) throw new Error(`listAllActiveRecordings failed: ${error.message}`);
     return (data ?? []) as RecordingRow[];
   }
