@@ -23,7 +23,10 @@ export function detectAudioMagic(bytes: Uint8Array): AudioMagicInfo {
     if (ascii4to8 === 'ftyp') return { kind: 'mp4/m4a', mime: 'audio/mp4', ext: 'm4a' };
     const ascii0to4 = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!);
     if (ascii0to4 === 'OggS') return { kind: 'ogg', mime: 'audio/ogg', ext: 'ogg' };
-    if (ascii0to4 === 'RIFF') return { kind: 'wav', mime: 'audio/wav', ext: 'wav' };
+    if (ascii0to4 === 'RIFF') {
+      const ascii8to12 = String.fromCharCode(bytes[8]!, bytes[9]!, bytes[10]!, bytes[11]!);
+      if (ascii8to12 === 'WAVE') return { kind: 'wav', mime: 'audio/wav', ext: 'wav' };
+    }
   }
   if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xf0) === 0xf0) {
     return { kind: 'aac-adts', mime: 'audio/aac', ext: 'aac' };

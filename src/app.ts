@@ -178,9 +178,22 @@ export function createApp(deps: AppDependencies): Hono {
       count: recordings.length,
     });
 
+    let cancelled = false;
+    let activeAbort: AbortController | null = null;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let currentIndex = 0;
+    let currentEntry: ZipPassThrough | null = null;
+    let currentBytes = 0;
+    let currentFileName = '';
+    let finishedMeta = false;
+    const metadata: Array<Record<string, unknown>> = [];
+
+    let zip!: Zip;
+
     const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const zip = new Zip((err, data, final) => {
+      start(controller) {
+        zip = new Zip((err, data, final) => {
+          if (cancelled) return;
           if (err) {
             controller.error(err);
             return;
@@ -192,74 +205,127 @@ export function createApp(deps: AppDependencies): Hono {
             controller.close();
           }
         });
-
+      },
+      async pull(controller) {
         try {
-          const metadata: Array<Record<string, unknown>> = [];
-          for (const rec of recordings) {
-            const b2Res = await deps.storage.getObject(rec.orig_key);
-            if (!b2Res.ok) {
-              await b2Res.body?.cancel().catch(() => {});
-              logEvent('error', 'vault_export_upstream_error', { recordingCode: rec.code, status: b2Res.status });
-              controller.error(new Error(`B2 upstream error ${b2Res.status}`));
-              return;
-            }
+          while (controller.desiredSize !== null && controller.desiredSize > 0) {
+            if (cancelled) return;
 
-            const ext = rec.orig_key.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
-            const rawLabel = (rec.person_label ?? rec.title ?? '').trim();
-            const slug = rawLabel
-              .replace(/[^a-zA-Z0-9._-]+/g, '-')
-              .replace(/^-+|-+$/g, '')
-              .slice(0, 40);
-            const fileName = slug ? `${rec.code}-${slug}.${ext}` : `${rec.code}.${ext}`;
-
-            const entry = new ZipPassThrough(fileName);
-            zip.add(entry);
-
-            let actualBytes = 0;
-            if (b2Res.body) {
-              const reader = b2Res.body.getReader();
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
+            if (activeReader) {
+              const { done, value } = await activeReader.read();
+              if (cancelled) return;
+              if (!done) {
                 if (value && value.byteLength > 0) {
-                  actualBytes += value.byteLength;
-                  entry.push(value, false);
+                  currentBytes += value.byteLength;
+                  currentEntry!.push(value, false);
                 }
+                continue;
               }
-              entry.push(new Uint8Array(0), true);
-            } else {
-              const buf = new Uint8Array(await b2Res.arrayBuffer());
-              actualBytes = buf.byteLength;
-              entry.push(buf, true);
+              activeReader.releaseLock();
+              activeReader = null;
+              activeAbort = null;
+              currentEntry!.push(new Uint8Array(0), true);
+              const rec = recordings[currentIndex - 1]!;
+              metadata.push({
+                code: rec.code,
+                label: rec.person_label,
+                title: rec.title,
+                is_favorite: rec.is_favorite,
+                orig_mime_type: rec.orig_mime_type,
+                size_bytes: currentBytes,
+                created_at: rec.created_at,
+                file: currentFileName,
+              });
+              continue;
             }
 
-            metadata.push({
-              code: rec.code,
-              label: rec.person_label,
-              title: rec.title,
-              is_favorite: rec.is_favorite,
-              orig_mime_type: rec.orig_mime_type,
-              size_bytes: actualBytes,
-              created_at: rec.created_at,
-              file: fileName,
-            });
-          }
+            if (currentIndex < recordings.length) {
+              const rec = recordings[currentIndex]!;
+              currentIndex += 1;
+              activeAbort = new AbortController();
+              const b2Res = await deps.storage.getObject(rec.orig_key, undefined, activeAbort.signal);
+              if (!b2Res.ok) {
+                await b2Res.body?.cancel().catch(() => {});
+                logEvent('error', 'vault_export_upstream_error', { recordingCode: rec.code, status: b2Res.status });
+                controller.error(new Error(`B2 upstream error ${b2Res.status}`));
+                return;
+              }
 
-          const metaEntry = new ZipPassThrough('metadata.json');
-          zip.add(metaEntry);
-          metaEntry.push(
-            strToU8(
-              JSON.stringify(
-                { exported_at: new Date().toISOString(), count: metadata.length, recordings: metadata },
-                null,
-                2
-              )
-            ),
-            true
-          );
-          zip.end();
+              const ext = rec.orig_key.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
+              const rawLabel = (rec.person_label ?? rec.title ?? '').trim();
+              const slug = rawLabel
+                .replace(/[^a-zA-Z0-9._-]+/g, '-')
+                .replace(/^-+|-+$/g, '')
+                .slice(0, 40);
+              currentFileName = slug ? `${rec.code}-${slug}.${ext}` : `${rec.code}.${ext}`;
+              currentEntry = new ZipPassThrough(currentFileName);
+              currentBytes = 0;
+              zip.add(currentEntry);
+
+              if (b2Res.body) {
+                activeReader = b2Res.body.getReader();
+              } else {
+                const buf = new Uint8Array(await b2Res.arrayBuffer());
+                currentBytes = buf.byteLength;
+                currentEntry.push(buf, true);
+                metadata.push({
+                  code: rec.code,
+                  label: rec.person_label,
+                  title: rec.title,
+                  is_favorite: rec.is_favorite,
+                  orig_mime_type: rec.orig_mime_type,
+                  size_bytes: currentBytes,
+                  created_at: rec.created_at,
+                  file: currentFileName,
+                });
+                activeAbort = null;
+              }
+              continue;
+            }
+
+            if (!finishedMeta) {
+              finishedMeta = true;
+              const metaEntry = new ZipPassThrough('metadata.json');
+              zip.add(metaEntry);
+              metaEntry.push(
+                strToU8(
+                  JSON.stringify(
+                    { exported_at: new Date().toISOString(), count: metadata.length, recordings: metadata },
+                    null,
+                    2
+                  )
+                ),
+                true
+              );
+              zip.end();
+            }
+            return;
+          }
         } catch (err) {
-          controller.error(err);
+          if (!cancelled) {
+            controller.error(err);
+          }
+        } finally {
+          if (cancelled && activeReader) {
+            try {
+              activeReader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      },
+      async cancel() {
+        cancelled = true;
+        activeAbort?.abort();
+        if (activeReader) {
+          await activeReader.cancel().catch(() => {});
+          try {
+            activeReader.releaseLock();
+          } catch {
+            // ignore
+          }
+          activeReader = null;
         }
       },
     });
