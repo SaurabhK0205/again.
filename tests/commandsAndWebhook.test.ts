@@ -527,6 +527,48 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     expect(meta.count).toBe(1);
     expect(meta.recordings[0]?.file).toBe('AG-0001-Mom.ogg');
   });
+
+  it('completes ZIP export cleanly for a slow consumer reading multi-chunk B2 streams', async () => {
+    const rec = makeRecording({ person_label: 'Mom', size_bytes: 4, replay_size_bytes: 8 });
+    const repo = {
+      listAllActiveRecordings: vi.fn().mockResolvedValue([rec]),
+    } as any;
+    const multiChunkStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0x4f, 0x67]));
+        controller.enqueue(new Uint8Array([0x67, 0x53]));
+        controller.close();
+      },
+    });
+    const storage = {
+      getObject: vi.fn().mockResolvedValue(new Response(multiChunkStream, { status: 200 })),
+    } as any;
+    const app = createApp({
+      repo,
+      storage,
+      ingestion: { drainWebhookInbox: vi.fn().mockResolvedValue(undefined) } as any,
+      metaAppSecret: 'app-secret',
+      metaVerifyToken: 'verify-tok',
+      defaultIgAccountId: 'ig-bot-1',
+      signingSecretsByKid: { v1: 'signing-secret-v1' },
+    });
+
+    const exportToken = signExportToken(rec.user_id, 'signing-secret-v1', 900, 'v1')!;
+    const res = await app.request(`/export/${exportToken}`);
+    expect(res.status).toBe(200);
+
+    const reader = res.body!.getReader();
+    const out: Uint8Array[] = [];
+    while (true) {
+      await new Promise((r) => setTimeout(r, 15));
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) out.push(value);
+    }
+    const combined = Buffer.concat(out.map((c) => Buffer.from(c)));
+    const files = unzipSync(new Uint8Array(combined));
+    expect(files['AG-0001-Mom.ogg']).toEqual(new Uint8Array([0x4f, 0x67, 0x67, 0x53]));
+  });
 });
 
 describe('IngestionService recovery & quota handling', () => {

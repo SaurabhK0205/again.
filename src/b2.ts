@@ -66,12 +66,19 @@ export class B2Storage {
     if (rangeHeader) {
       headers.Range = rangeHeader;
     }
-    const timeoutSignal = AbortSignal.timeout(30_000);
-    return this.client.fetch(this.objectUrl(key), {
-      method: 'GET',
-      headers,
-      signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
-    });
+    // Abort fetch if response headers do not arrive within 30s; cleared once headers resolve.
+    const headerTimeout = new AbortController();
+    const timer = setTimeout(() => headerTimeout.abort(new Error('B2 GET headers timeout')), 30_000);
+    const combinedSignal = signal ? AbortSignal.any([signal, headerTimeout.signal]) : headerTimeout.signal;
+    try {
+      return await this.client.fetch(this.objectUrl(key), {
+        method: 'GET',
+        headers,
+        signal: combinedSignal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async deleteObject(key: string): Promise<void> {
