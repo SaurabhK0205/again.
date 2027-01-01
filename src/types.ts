@@ -14,9 +14,14 @@ export interface UserRow {
   storage_quota_bytes: number;
   recording_count: number;
   max_recordings: number;
+  recovery_lookup_id?: string | null;
+  recovery_code_hash?: string | null;
+  recovery_code_created_at?: string | null;
   created_at: string;
   updated_at: string;
 }
+
+export type RecoverAccountOutcome = 'recovered' | 'invalid_code' | 'same_account' | 'target_not_empty';
 
 export interface RecordingRow {
   id: string;
