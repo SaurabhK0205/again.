@@ -212,7 +212,8 @@ export function createApp(deps: AppDependencies): Hono {
             if (cancelled) return;
 
             if (activeReader) {
-              const { done, value } = await activeReader.read();
+              const readResult = await readWithTimeout(activeReader, 30_000);
+              const { done, value } = readResult;
               if (cancelled) return;
               if (!done) {
                 if (value && value.byteLength > 0) {
@@ -343,6 +344,23 @@ export function createApp(deps: AppDependencies): Hono {
   });
 
   return app;
+}
+
+async function readWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('B2 GET chunk timeout')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function readRawBodyWithLimit(req: Request, maxBytes: number): Promise<Buffer | null> {
