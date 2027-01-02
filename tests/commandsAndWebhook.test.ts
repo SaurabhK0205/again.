@@ -653,6 +653,9 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
       const res = await app.request(path);
       expect(res.status).toBe(200);
       expect(res.headers.get('content-type')).toContain('text/html');
+      if (path === '/privacy') {
+        expect(await res.text()).toContain('not end-to-end encrypted');
+      }
     }
   });
 });

@@ -31,6 +31,7 @@ export function createApp(deps: AppDependencies): Hono {
 <li>We store only your audio recordings, your user-assigned labels, and minimal account identifiers needed to reply in DM.</li>
 <li>We never run AI transcription, speaker identification, voice cloning, ads, or behavioral tracking.</li>
 <li>Audio is stored in private Backblaze B2 object storage; metadata is stored in Supabase PostgreSQL.</li>
+<li>Because Instagram DMs pass through the bot's Instagram inbox, messages and voice notes are not end-to-end encrypted against the service operator; we do not open or listen to your messages except when troubleshooting with your permission.</li>
 <li>You can download everything anytime with <code>export</code> or permanently erase everything with <code>delete all</code>.</li>
 </ul>`
     )
