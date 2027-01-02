@@ -526,6 +526,11 @@ export class CommandService {
       return;
     }
 
+    const allowFallback = await this.repo.checkRateLimit(`unknown_cmd:${user.id}`, 60, 2);
+    if (!allowFallback) {
+      return;
+    }
+
     await this.sendTextOrThrow(
       igAccountId,
       user.platform_user_id,
