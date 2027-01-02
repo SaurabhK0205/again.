@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 
 export interface ReplayClaims {
   aud: 'ig_replay';
@@ -139,4 +139,42 @@ export function verifyExportToken(
     return null;
   }
   return parsed as unknown as ExportClaims;
+}
+
+export function generateRecoveryCode(): { fullCode: string; lookupId: string; storedHash: string } {
+  const lookupId = randomBytes(4).toString('hex').toUpperCase();
+  const secret = randomBytes(8).toString('hex').toUpperCase();
+  const fullCode = `AG-REC-${lookupId}-${secret.slice(0, 4)}-${secret.slice(4, 8)}-${secret.slice(8, 12)}-${secret.slice(12, 16)}`;
+  const salt = randomBytes(16).toString('hex');
+  const hash = scryptSync(secret, salt, 32).toString('hex');
+  return {
+    fullCode,
+    lookupId,
+    storedHash: `v1$${salt}$${hash}`,
+  };
+}
+
+export function parseRecoveryCode(raw: string): { lookupId: string; secret: string } | null {
+  const cleaned = raw.trim().toUpperCase();
+  const grouped = /^AG-REC-([A-F0-9]{8})-([A-F0-9]{4})-([A-F0-9]{4})-([A-F0-9]{4})-([A-F0-9]{4})$/.exec(cleaned);
+  if (grouped) {
+    return {
+      lookupId: grouped[1]!,
+      secret: `${grouped[2]!}${grouped[3]!}${grouped[4]!}${grouped[5]!}`,
+    };
+  }
+  const compact = /^AG-REC-([A-F0-9]{8})-([A-F0-9]{16})$/.exec(cleaned);
+  if (compact) {
+    return { lookupId: compact[1]!, secret: compact[2]! };
+  }
+  return null;
+}
+
+export function verifyRecoverySecret(secret: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'v1' || !parts[1] || !parts[2]) {
+    return false;
+  }
+  const derived = scryptSync(secret.toUpperCase(), parts[1], 32).toString('hex');
+  return safeEqual(derived, parts[2]);
 }

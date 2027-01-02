@@ -3,10 +3,13 @@ import { describe, it, expect } from 'vitest';
 import { buildIlikeContainsPattern } from '../src/db/repository.ts';
 import { detectAudioMagic, isAllowedMetaMediaHost, isPrivateOrLoopbackIp } from '../src/utils/audio.ts';
 import {
+  generateRecoveryCode,
+  parseRecoveryCode,
   signExportToken,
   signReplayToken,
   verifyExportToken,
   verifyMetaSignature,
+  verifyRecoverySecret,
   verifyReplayToken,
 } from '../src/utils/crypto.ts';
 
@@ -86,5 +89,17 @@ describe('audio validation & SSRF guards', () => {
     expect(verifyExportToken(expiredExport, { v1: 'secret-v1' })).toBeNull();
 
     expect(buildIlikeContainsPattern('100%_a\\b')).toBe('%100\\%\\_a\\\\b%');
+  });
+
+  it('generates, parses, and verifies salted scrypt recovery codes', () => {
+    const { fullCode, lookupId, storedHash } = generateRecoveryCode();
+    expect(fullCode).toMatch(/^AG-REC-[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
+
+    const parsed = parseRecoveryCode(fullCode.toLowerCase());
+    expect(parsed).not.toBeNull();
+    expect(parsed?.lookupId).toBe(lookupId);
+    expect(verifyRecoverySecret(parsed!.secret, storedHash)).toBe(true);
+    expect(verifyRecoverySecret('0000000000000000', storedHash)).toBe(false);
+    expect(parseRecoveryCode('not-a-code')).toBeNull();
   });
 });

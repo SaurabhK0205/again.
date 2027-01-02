@@ -10,7 +10,7 @@ import { parseInstagramWebhook } from '../src/channels/instagram/webhook.ts';
 import { CommandService } from '../src/services/commandService.ts';
 import { IngestionService } from '../src/services/ingestionService.ts';
 import type { RecordingRow, UserRow } from '../src/types.ts';
-import { signExportToken, signReplayToken, verifyReplayToken } from '../src/utils/crypto.ts';
+import { generateRecoveryCode, signExportToken, signReplayToken, verifyReplayToken } from '../src/utils/crypto.ts';
 
 function makeUser(): UserRow {
   return {
@@ -401,6 +401,74 @@ describe('CommandService P0 commands', () => {
     expect(repo.toggleFavoriteEventAtomic).toHaveBeenLastCalledWith('ev-2', user.id, 'AG-0002');
     expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', 'Mom  Dad (AG-0002) removed from favorites.');
   });
+
+  it('generates and verifies P2 account recovery codes with rate limiting', async () => {
+    const { fullCode, lookupId, storedHash } = generateRecoveryCode();
+    const oldUser = { ...makeUser(), id: 'old-user-uuid', recovery_lookup_id: lookupId, recovery_code_hash: storedHash };
+    const newUser = { ...makeUser(), id: 'new-user-uuid', platform_user_id: 'igsid-new' };
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const repo = {
+      setRecoveryCodeAtomic: vi.fn().mockResolvedValue(true),
+      checkRateLimit: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false),
+      getUserByRecoveryLookupId: vi.fn().mockResolvedValue(oldUser),
+      recoverAccountAtomic: vi.fn().mockResolvedValue('recovered'),
+    } as any;
+
+    const svc = new CommandService(
+      repo,
+      {} as any,
+      { sendTextReply, sendAudioReply: vi.fn() } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+
+    await svc.handleCommand(oldUser, 'ig-bot-1', 'recovery');
+    expect(repo.setRecoveryCodeAtomic).toHaveBeenCalledWith('old-user-uuid', expect.any(String), expect.stringMatching(/^v1\$/));
+    expect(sendTextReply).toHaveBeenLastCalledWith('ig-bot-1', 'igsid-123', expect.stringContaining('Recovery code: AG-REC-'));
+
+    await svc.handleCommand(newUser, 'ig-bot-1', `recover ${fullCode}`);
+    expect(repo.recoverAccountAtomic).toHaveBeenCalledWith(
+      'new-user-uuid',
+      'instagram',
+      'igsid-new',
+      lookupId,
+      storedHash
+    );
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-new',
+      expect.stringContaining('transferred to this account')
+    );
+
+    await svc.handleCommand(newUser, 'ig-bot-1', `recover ${fullCode}`);
+    expect(sendTextReply).toHaveBeenLastCalledWith(
+      'ig-bot-1',
+      'igsid-new',
+      expect.stringContaining('Too many recovery attempts')
+    );
+  });
+
+  it('suppresses unknown-command fallback replies when DB rate limit is exceeded', async () => {
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const repo = {
+      checkRateLimit: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false),
+    } as any;
+    const svc = new CommandService(
+      repo,
+      {} as any,
+      { sendTextReply, sendAudioReply: vi.fn() } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+    const user = makeUser();
+
+    await svc.handleCommand(user, 'ig-bot-1', 'hello bot');
+    expect(sendTextReply).toHaveBeenCalledTimes(1);
+
+    await svc.handleCommand(user, 'ig-bot-1', 'hello bot again');
+    expect(sendTextReply).toHaveBeenCalledTimes(1);
+    expect(repo.checkRateLimit).toHaveBeenCalledWith(`unknown_cmd:${user.id}`, 60, 2);
+  });
 });
 
 describe('Hono app routes (webhook + /media/r/:token)', () => {
@@ -568,6 +636,27 @@ describe('Hono app routes (webhook + /media/r/:token)', () => {
     const combined = Buffer.concat(out.map((c) => Buffer.from(c)));
     const files = unzipSync(new Uint8Array(combined));
     expect(files['AG-0001-Mom.ogg']).toEqual(new Uint8Array([0x4f, 0x67, 0x67, 0x53]));
+  });
+
+  it('serves P2 privacy, terms, and data-deletion pages', async () => {
+    const app = createApp({
+      repo: {} as any,
+      storage: {} as any,
+      ingestion: { drainWebhookInbox: vi.fn().mockResolvedValue(undefined) } as any,
+      metaAppSecret: 'app-secret',
+      metaVerifyToken: 'verify-tok',
+      defaultIgAccountId: 'ig-bot-1',
+      signingSecretsByKid: { v1: 'signing-secret-v1' },
+    });
+
+    for (const path of ['/privacy', '/terms', '/data-deletion']) {
+      const res = await app.request(path);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/html');
+      if (path === '/privacy') {
+        expect(await res.text()).toContain('not end-to-end encrypted');
+      }
+    }
   });
 });
 
