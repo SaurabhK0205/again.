@@ -447,6 +447,28 @@ describe('CommandService P0 commands', () => {
       expect.stringContaining('Too many recovery attempts')
     );
   });
+
+  it('suppresses unknown-command fallback replies when DB rate limit is exceeded', async () => {
+    const sendTextReply = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+    const repo = {
+      checkRateLimit: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false),
+    } as any;
+    const svc = new CommandService(
+      repo,
+      {} as any,
+      { sendTextReply, sendAudioReply: vi.fn() } as any,
+      'signing-secret-v1',
+      'https://again.example.com'
+    );
+    const user = makeUser();
+
+    await svc.handleCommand(user, 'ig-bot-1', 'hello bot');
+    expect(sendTextReply).toHaveBeenCalledTimes(1);
+
+    await svc.handleCommand(user, 'ig-bot-1', 'hello bot again');
+    expect(sendTextReply).toHaveBeenCalledTimes(1);
+    expect(repo.checkRateLimit).toHaveBeenCalledWith(`unknown_cmd:${user.id}`, 60, 2);
+  });
 });
 
 describe('Hono app routes (webhook + /media/r/:token)', () => {
